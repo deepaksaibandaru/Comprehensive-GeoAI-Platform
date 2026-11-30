@@ -1665,7 +1665,7 @@ function loadModels(forceRefresh = false) {
                                     <button class="btn btn-success" onclick="exportModelWithFormat(${idx})" style="padding: 0 8px;"><i class="fas fa-download"></i> Export</button>
                                 ` : ''}
                                 
-                                <button class="btn btn-danger" onclick="deleteModel(${idx})" style="padding: 0 8px;"><i class="fas fa-trash"></i></button>
+                                <button class="btn btn-danger" onclick="deleteModel(${idx}, null, this)" style="padding: 0 8px;"><i class="fas fa-trash"></i></button>
                             </div>
                         </div>`;
                 });
@@ -1962,16 +1962,29 @@ function importDlpk(input) {
 }
 
 function downloadModel(path) { if (!path) return; const name = String(path).split(/[\\/]/).pop(); fetch('/api/models/download?path=' + encodeURIComponent(path)).then(async r => { if (!r.ok) { alert('Download failed'); return null; } return r.blob(); }).then(blob => { if (!blob) return; const url = URL.createObjectURL(blob), a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 10000); }); }
-function deleteModel(pathOrIdx, modelName) {
+const _deletingModelPaths = new Set();
+
+function deleteModel(pathOrIdx, modelName, btnEl) {
     const modelObj = (typeof pathOrIdx === 'number') ? availableModels[pathOrIdx] : null;
     const rawPath = modelObj ? modelObj.filepath : pathOrIdx;
     const resolvedName = modelObj ? modelObj.model_name : (modelName || null);
-    if (!rawPath || !confirm('Delete model?')) return;
+    if (!rawPath) return;
     const normPath = normalizeModelPath(rawPath);
+    if (_deletingModelPaths.has(normPath)) return;
+    if (!confirm('Delete model?')) return;
+
+    _deletingModelPaths.add(normPath);
     const list = document.getElementById('yourModelsList');
     if (document.activeElement && list && list.contains(document.activeElement)) {
         try { document.activeElement.blur(); } catch(e) {}
     }
+    const cardEl = btnEl && btnEl.closest ? btnEl.closest('.model-card') : null;
+    if (btnEl) {
+        btnEl.disabled = true;
+        btnEl.innerHTML = '<i class="fas fa-spinner fa-spin"></i>';
+    }
+    if (cardEl) cardEl.style.opacity = '0.45';
+
     fetch('/api/models/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1994,18 +2007,24 @@ function deleteModel(pathOrIdx, modelName) {
         if (list) list.dataset.signature = '';
         const extra = (d.count && d.count > 1) ? ` (removed ${d.count} matching files)` : '';
         addLog('success', `Deleted model: ${(resolvedName || normPath.split('/').pop())}${extra}`);
-        loadModels(true);
+        return loadModels(true);
     })
     .catch(e => {
-        console.error('deleteModel error:', e);
         if (e.status === 404) {
             if (list) list.dataset.signature = '';
-            loadModels(true);
-            addLog('warning', 'Model file was already deleted on disk — refreshed list.');
-            return;
+            return loadModels(true);
         }
+        console.error('deleteModel error:', e);
+        if (btnEl) {
+            btnEl.disabled = false;
+            btnEl.innerHTML = '<i class="fas fa-trash"></i>';
+        }
+        if (cardEl) cardEl.style.opacity = '1';
         addLog('error', 'Failed to delete model: ' + e.message);
         alert('Could not delete model: ' + e.message);
+    })
+    .finally(() => {
+        _deletingModelPaths.delete(normPath);
     });
 }
 function showLoadModelDialog() { const m = document.getElementById('modelSelectModal'); if (m) m.classList.add('active'); loadModelsForModal(); setTimeout(refreshEvaluateModelStatus, 300); }
