@@ -593,8 +593,9 @@ def _read_dlpk_metadata(dlpk_path):
     try:
         import zipfile
         with zipfile.ZipFile(dlpk_path, "r") as z:
-            emd_files = [n for n in z.namelist() if n.lower().endswith(".emd")]
+            emd_files = [n for n in z.namelist() if n.lower().endswith(".emd") and not n.endswith("/")]
             if emd_files:
+                emd_files.sort(key=lambda n: (n.replace("\\", "/").count("/"), n))
                 data = json.loads(z.read(emd_files[0]).decode("utf-8-sig"))
                 if isinstance(data, dict):
                     return data
@@ -741,6 +742,38 @@ def load_checkpoint(model_path, device, requested_num_classes=None):
             "class_names": meta.get("class_names") or ["background", "road"],
             "tile_size": saved_tile,
             "target_size": saved_tile,
+        })
+        model.to(device)
+        model.eval()
+        return model, meta
+
+    if "layers.11.0.weight" in state_dict and any(k.startswith("layers.0.") for k in state_dict):
+        from models.fastai_unet import FastAIDynamicUNet
+        model = FastAIDynamicUNet.from_state_dict(state_dict)
+        num_cls = int(model.num_classes)
+        cls_names = list(meta.get("class_names") or [])
+        if len(cls_names) != num_cls:
+            cls_names = [cls_names[i] if i < len(cls_names) else ("background" if i == 0 else f"class_{i}") for i in range(num_cls)]
+        emd_colors = {}
+        if emd_meta and isinstance(emd_meta.get("Classes"), list):
+            for c in emd_meta["Classes"]:
+                if isinstance(c, dict) and c.get("Value") is not None and isinstance(c.get("Color"), (list, tuple)) and len(c["Color"]) >= 3:
+                    rgb = [max(0, min(255, int(v))) for v in c["Color"][:3]]
+                    emd_colors[int(c["Value"])] = f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
+        saved_tile = int(meta.get("tile_size") or meta.get("target_size") or 512)
+        extra = dict(meta.get("extra_info") or {})
+        if emd_colors:
+            extra["class_colors"] = emd_colors
+        meta.update({
+            "model_type": "unet",
+            "architecture": "FastAIDynamicUNet",
+            "backbone": model.backbone_name,
+            "mode": "multiclass" if num_cls > 2 else "binary",
+            "num_classes": num_cls,
+            "class_names": cls_names,
+            "tile_size": saved_tile,
+            "target_size": saved_tile,
+            "extra_info": extra,
         })
         model.to(device)
         model.eval()
@@ -2740,20 +2773,28 @@ def _emd_to_model_meta(emd_data, filename):
     b_info = emd_data.get("BraeinAI", {}) if isinstance(emd_data.get("BraeinAI"), dict) else {}
     params = emd_data.get("ModelParameters", {}) if isinstance(emd_data.get("ModelParameters"), dict) else {}
     is_sam_roads = str(emd_data.get("Framework") or "").lower() == "samroads" or str(emd_data.get("ModelConfiguration") or "").lower() == "sam_roads_inference"
-    default_type = "sam_road" if is_sam_roads else "mask_rcnn"
-    default_arch = "SAMRoad" if is_sam_roads else emd_data.get("ModelConfiguration", "MaskRCNN")
-    default_backbone = "vit_b" if is_sam_roads else params.get("backbone", "resnet50")
-    default_tile = 512 if is_sam_roads else 256
+    is_fastai_unet = str(emd_data.get("ModelConfiguration") or "").lower() == "_unet" or str(emd_data.get("ModelName") or "").lower() == "unetclassifier"
+    cls_names = _class_names_from_emd(emd_data)
+    if is_sam_roads:
+        default_type, default_arch, default_backbone, default_mode, default_tile = "sam_road", "SAMRoad", "vit_b", "binary", 512
+    elif is_fastai_unet:
+        default_type = "unet"
+        default_arch = "FastAIDynamicUNet"
+        default_backbone = params.get("backbone", "resnet34")
+        default_mode = "multiclass" if (cls_names and len(cls_names) > 2) else "binary"
+        default_tile = 512
+    else:
+        default_type, default_arch, default_backbone, default_mode, default_tile = "mask_rcnn", emd_data.get("ModelConfiguration", "MaskRCNN"), params.get("backbone", "resnet50"), params.get("mode", "binary"), 256
     return {
         "model_name": b_info.get("ModelName") or os.path.splitext(filename)[0],
         "model_type": b_info.get("ModelTypeBraein", default_type),
         "architecture": b_info.get("Architecture", default_arch),
         "backbone": b_info.get("Backbone", default_backbone),
-        "mode": b_info.get("Mode", params.get("mode", "binary")),
+        "mode": b_info.get("Mode", default_mode),
         "epoch": b_info.get("Epoch", 0),
         "best_iou": float(b_info.get("BestIoU", 0.0) or 0.0),
         "tile_size": int(emd_data.get("ImageHeight", default_tile)),
-        "class_names": _class_names_from_emd(emd_data),
+        "class_names": cls_names,
         "is_dlpk": True,
         "extra_info": b_info,
     }
@@ -4135,6 +4176,9 @@ async def predict_compat(data: Dict):
             if model_type == "sam_road":
                 tile_size = int(meta.get("tile_size") or meta.get("target_size") or getattr(model, "image_size", 512))
             stride, prob_sum, prob_weight = max(1, int(tile_size * 0.8)), np.zeros((H, W), dtype=np.float32), np.zeros((H, W), dtype=np.float32)
+            mc_prob_sum = None
+            num_out_channels = 1 if mode == "binary" else int(meta.get("num_classes") or len(model_class_names) or 2)
+            is_multiclass_seg = (mode != "binary") and (num_out_channels > 2)
             ys, xs = list(range(0, max(H - tile_size, 0) + 1, stride)) or [0], list(range(0, max(W - tile_size, 0) + 1, stride)) or [0]
             if ys[-1] != max(H - tile_size, 0): ys.append(max(H - tile_size, 0))
             if xs[-1] != max(W - tile_size, 0): xs.append(max(W - tile_size, 0))
@@ -4148,16 +4192,22 @@ async def predict_compat(data: Dict):
                             arr = np.asarray(tile.convert("RGB")); pad = np.pad(arr, ((0, tile_size - th), (0, tile_size - tw), (0, 0)), mode="edge")
                             tile = Image.fromarray(pad.astype(np.uint8), mode="RGB")
                         tile_t = eval_tf(tile).unsqueeze(0).to(device); out = model(tile_t); out = out[0] if isinstance(out, (list, tuple)) else out
+                        if mode != "binary" and out.ndim == 4 and out.shape[1] > 2:
+                            is_multiclass_seg = True
+                            num_out_channels = int(out.shape[1])
+                            if mc_prob_sum is None:
+                                mc_prob_sum = np.zeros((num_out_channels, H, W), dtype=np.float32)
+                            tile_probs = torch.softmax(out, dim=1)[0, :, :th, :tw].float().cpu().numpy()
+                            if tile_probs.shape[1:] != (th, tw):
+                                tile_probs = np.stack([cv2.resize(tile_probs[c], (tw, th), interpolation=cv2.INTER_LINEAR) for c in range(num_out_channels)], axis=0)
+                            mc_prob_sum[:, y:y2, x:x2] += tile_probs
+                            prob_weight[y:y2, x:x2] += 1.0
+                            tiles_processed += 1
+                            continue
                         tile_prob = torch.sigmoid(out)[0, 0].float().cpu().numpy() if mode == "binary" else torch.softmax(out, dim=1)[0, 1].float().cpu().numpy()
                         tile_prob = np.asarray(tile_prob[:th, :tw], dtype=np.float32)
                         if tile_prob.shape != (th, tw): tile_prob = cv2.resize(tile_prob, (tw, th), interpolation=cv2.INTER_LINEAR)
                         prob_sum[y:y2, x:x2] += tile_prob; prob_weight[y:y2, x:x2] += 1.0; tiles_processed += 1
-            
-            prob_map = np.divide(prob_sum, np.maximum(prob_weight, 1e-6), out=np.zeros_like(prob_sum), where=prob_weight > 0)
-            mask_bool = prob_map >= threshold
-            
-            foreground_pixels = int(np.count_nonzero(mask_bool))
-            foreground_ratio = float(foreground_pixels / max(H * W, 1))
             
             west_s, east_s, south_s, north_s = float(bounds["west"]), float(bounds["east"]), float(bounds["south"]), float(bounds["north"])
 
@@ -4176,51 +4226,77 @@ async def predict_compat(data: Dict):
                     ring.append(ring[0])
                 return ring if len(ring) >= 4 else None
 
-            n_components, component_labels, component_stats, _ = cv2.connectedComponentsWithStats(mask_bool.astype(np.uint8), connectivity=8)
-            for component_id in range(1, n_components):
-                pixel_area = int(component_stats[component_id, cv2.CC_STAT_AREA])
-                if pixel_area < min_area: components_removed += 1; continue
-                component_mask = (component_labels == component_id).astype(np.uint8)
-                contours, hierarchy = cv2.findContours(component_mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
-                if not contours: continue
-                comp_conf = round(float(np.mean(prob_map[component_labels == component_id])), 4)
-                area_m2 = round(float(pixel_area * gsd * gsd), 2) if gsd else None
-                if hierarchy is not None and len(hierarchy) > 0:
-                    hier = hierarchy[0]
-                    for idx, cnt in enumerate(contours):
-                        if hier[idx][3] != -1:
-                            continue
-                        if cv2.contourArea(cnt) < max(1, min_area):
-                            continue
-                        outer_ring = _contour_to_geo_ring(cnt, eps_px=1.2)
-                        if not outer_ring:
-                            continue
-                        rings = [outer_ring]
-                        child_idx = int(hier[idx][2])
-                        while child_idx != -1:
-                            if cv2.contourArea(contours[child_idx]) >= 4.0:
-                                hole_ring = _contour_to_geo_ring(contours[child_idx], eps_px=1.2)
-                                if hole_ring:
-                                    rings.append(hole_ring)
-                            child_idx = int(hier[child_idx][0])
-                        features.append({
-                            "type": "Feature",
-                            "geometry": {"type": "Polygon", "coordinates": rings},
-                            "properties": {
-                                "class_name": prediction_label,
-                                "label": prediction_label,
-                                "confidence": comp_conf,
-                                "area": pixel_area,
-                                "area_px": pixel_area,
-                                "pixel_count": pixel_area,
-                                "area_m2": area_m2,
-                                "model_iou": float(training_state.best_map),
-                            }
-                        })
-                        components_kept += 1
-                else:
-                    feat = _feature_from_polygon_contour(max(contours, key=cv2.contourArea), prob_map, bounds, W, H, prediction_label, area_geo_factor=(gsd * gsd if gsd else None), confidence=comp_conf, model_iou=training_state.best_map, min_area=0, simplify_tolerance=0.001)
-                    if feat is not None: feat["properties"]["pixel_count"] = pixel_area; feat["properties"]["confidence"] = comp_conf; features.append(feat); components_kept += 1
+            def _extract_features_for_mask(cls_mask, cls_prob_map, cls_label, cls_id=1, cls_color=None, eff_min_area=0):
+                nonlocal components_kept, components_removed
+                n_comp, comp_labels, comp_stats, _ = cv2.connectedComponentsWithStats(cls_mask.astype(np.uint8), connectivity=8)
+                for component_id in range(1, n_comp):
+                    pixel_area = int(comp_stats[component_id, cv2.CC_STAT_AREA])
+                    if pixel_area < eff_min_area: components_removed += 1; continue
+                    component_mask = (comp_labels == component_id).astype(np.uint8)
+                    contours, hierarchy = cv2.findContours(component_mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+                    if not contours: continue
+                    comp_conf = round(float(np.mean(cls_prob_map[comp_labels == component_id])), 4)
+                    area_m2 = round(float(pixel_area * gsd * gsd), 2) if gsd else None
+                    base_props = {
+                        "class_id": int(cls_id),
+                        "class_name": cls_label,
+                        "label": cls_label,
+                        "confidence": comp_conf,
+                        "area": pixel_area,
+                        "area_px": pixel_area,
+                        "pixel_count": pixel_area,
+                        "area_m2": area_m2,
+                        "model_iou": float(training_state.best_map),
+                    }
+                    if cls_color:
+                        base_props["color"] = cls_color
+                    if hierarchy is not None and len(hierarchy) > 0:
+                        hier = hierarchy[0]
+                        for idx, cnt in enumerate(contours):
+                            if hier[idx][3] != -1:
+                                continue
+                            if cv2.contourArea(cnt) < max(1, eff_min_area):
+                                continue
+                            outer_ring = _contour_to_geo_ring(cnt, eps_px=1.2)
+                            if not outer_ring:
+                                continue
+                            rings = [outer_ring]
+                            child_idx = int(hier[idx][2])
+                            while child_idx != -1:
+                                if cv2.contourArea(contours[child_idx]) >= 4.0:
+                                    hole_ring = _contour_to_geo_ring(contours[child_idx], eps_px=1.2)
+                                    if hole_ring:
+                                        rings.append(hole_ring)
+                                child_idx = int(hier[child_idx][0])
+                            features.append({"type": "Feature", "geometry": {"type": "Polygon", "coordinates": rings}, "properties": dict(base_props)})
+                            components_kept += 1
+                    else:
+                        feat = _feature_from_polygon_contour(max(contours, key=cv2.contourArea), cls_prob_map, bounds, W, H, cls_label, area_geo_factor=(gsd * gsd if gsd else None), confidence=comp_conf, model_iou=training_state.best_map, min_area=0, simplify_tolerance=0.001)
+                        if feat is not None:
+                            feat["properties"].update(base_props)
+                            features.append(feat); components_kept += 1
+
+            if is_multiclass_seg and mc_prob_sum is not None:
+                probs_map = np.divide(mc_prob_sum, np.maximum(prob_weight[None, :, :], 1e-6), out=np.zeros_like(mc_prob_sum), where=prob_weight[None, :, :] > 0)
+                class_map = np.argmax(probs_map, axis=0)
+                max_prob_map = np.max(probs_map, axis=0)
+                fg_mask = (class_map > 0) & (max_prob_map >= threshold)
+                foreground_pixels = int(np.count_nonzero(fg_mask))
+                foreground_ratio = float(foreground_pixels / max(H * W, 1))
+                class_colors = (meta.get("extra_info") or {}).get("class_colors") or {}
+                eff_min = min_area if min_area > 0 else 8
+                for cid in range(1, num_out_channels):
+                    cls_mask = (class_map == cid) & (max_prob_map >= threshold)
+                    if not np.any(cls_mask):
+                        continue
+                    cls_label = str(model_class_names[cid]).strip() if cid < len(model_class_names) else f"class_{cid}"
+                    _extract_features_for_mask(cls_mask, probs_map[cid], cls_label, cls_id=cid, cls_color=class_colors.get(cid), eff_min_area=eff_min)
+            else:
+                prob_map = np.divide(prob_sum, np.maximum(prob_weight, 1e-6), out=np.zeros_like(prob_sum), where=prob_weight > 0)
+                mask_bool = prob_map >= threshold
+                foreground_pixels = int(np.count_nonzero(mask_bool))
+                foreground_ratio = float(foreground_pixels / max(H * W, 1))
+                _extract_features_for_mask(mask_bool, prob_map, prediction_label, cls_id=1, cls_color=None, eff_min_area=min_area)
 
         dropped = 0
         aoi_clip_shape = None

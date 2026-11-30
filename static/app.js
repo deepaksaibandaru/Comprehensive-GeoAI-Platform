@@ -1832,7 +1832,13 @@ function loadModel(path) {
         if (d.backbone) currentBackbone = d.backbone;
         if (d.mode) currentMode = d.mode;
 
-        const ppType = document.getElementById('postProcessType')?.value || 'buildings';
+        const isMultiClassLandCover = (d.mode === 'multiclass' && Array.isArray(d.class_names) && d.class_names.length > 2);
+        const ppSelect = document.getElementById('postProcessType');
+        if (isMultiClassLandCover && ppSelect) {
+            ppSelect.value = 'none';
+            if (typeof updateRoadCenterlinesVisibility === 'function') updateRoadCenterlinesVisibility('none');
+        }
+        const ppType = ppSelect?.value || 'buildings';
         if (PREDICT_FEATURE_PRESETS[ppType]) {
             applyPredictFeaturePreset(ppType);
         } else {
@@ -2226,6 +2232,28 @@ function buildRoadsSummaryHtml(count) {
     return `<span style="color:#34d399;">Roads: <b>${pctStr}%</b> of AOI covered${areaTxt}</span>`;
 }
 
+function createPredictGeoJsonLayer(geojson) {
+    return L.geoJSON(geojson, {
+        style: function(f) {
+            const gType = f?.geometry?.type || '';
+            if (gType === 'LineString' || gType === 'MultiLineString') {
+                return { color: '#38bdf8', weight: 3, opacity: 0.98, lineCap: 'round', lineJoin: 'round' };
+            }
+            const c = Number(f.properties?.confidence || 0.5);
+            const col = f.properties?.color || '#22c55e';
+            return { color: col, weight: 2, opacity: 0.95, fillColor: col, fillOpacity: 0.20 + c * 0.35 };
+        },
+        onEachFeature: function(f, layer) {
+            const p = f.properties || {}, conf = ((p.confidence || 0) * 100).toFixed(1), cls = p.class_name || 'object', iid = p.instance_id !== undefined ? p.instance_id : '—';
+            const isLine = f?.geometry?.type === 'LineString' || f?.geometry?.type === 'MultiLineString' || p.centerline;
+            const col = isLine ? '#38bdf8' : (p.color || '#22c55e');
+            const metricRow = isLine ? `<div>Length: <b>${Math.round(p.length_m || 0)}</b> m</div>` : `<div>Area: <b>${Math.round(p.area_px || p.area || p.area_m2 || 0)}</b> px</div>`;
+            layer.bindPopup(`<div style="font-family:'Segoe UI',monospace;font-size:12px;color:#e2e8f0;background:#0f172a;padding:6px 10px;border-radius:4px;"><div style="font-weight:700;color:${col};margin-bottom:2px;">${cls}${isLine ? ' (centerline)' : ''}</div><div>Segment: <b>#${iid}</b></div><div>Confidence: <b style="color:#34d399;">${conf}%</b></div>${metricRow}</div>`);
+            layer.on('mouseover', function() { this.openPopup(); });
+        }
+    }).addTo(mapPredict);
+}
+
 function handlePredictionResponse(d, predictionStartedAt, ps) {
     lastPredictionGeojson = d.geojson;
     lastPredictionShp = d.shp_url || d.shp_path;
@@ -2250,17 +2278,7 @@ function handlePredictionResponse(d, predictionStartedAt, ps) {
     }
     if (predictResultLayer) { mapPredict.removeLayer(predictResultLayer); predictResultLayer = null; }
     if (count > 0 && d.geojson) {
-        predictResultLayer = L.geoJSON(d.geojson, {
-            style: function(f) {
-                const c = Number(f.properties?.confidence || 0.5);
-                return { color: '#22c55e', weight: 2, opacity: 0.95, fillColor: '#22c55e', fillOpacity: 0.15 + c * 0.35 };
-            },
-            onEachFeature: function(f, layer) {
-                const p = f.properties || {}, conf = ((p.confidence || 0) * 100).toFixed(1), area = Math.round(p.area_px || p.area || 0), cls = p.class_name || 'object', iid = p.instance_id !== undefined ? p.instance_id : '—';
-                layer.bindPopup(`<div style="font-family:'Segoe UI',monospace;font-size:12px;color:#e2e8f0;background:#0f172a;padding:6px 10px;border-radius:4px;"><div style="font-weight:700;color:#22c55e;margin-bottom:2px;">${cls}</div><div>Instance: <b>#${iid}</b></div><div>Confidence: <b style="color:#34d399;">${conf}%</b></div><div>Area: <b>${area}</b> px</div></div>`);
-                layer.on('mouseover', function() { this.openPopup(); });
-            }
-        }).addTo(mapPredict);
+        predictResultLayer = createPredictGeoJsonLayer(d.geojson);
         try {
             const b = predictResultLayer.getBounds();
             if (b.isValid()) mapPredict.fitBounds(b, {padding:[40,40]});
@@ -2538,23 +2556,7 @@ function _updatePredictMapWithGeojson(geojson, shpUrl) {
     if (mapPredict) {
         if (predictResultLayer) { mapPredict.removeLayer(predictResultLayer); predictResultLayer = null; }
         if (count > 0 && geojson) {
-            predictResultLayer = L.geoJSON(geojson, {
-                style: function(f) {
-                    const gType = f?.geometry?.type || '';
-                    if (gType === 'LineString' || gType === 'MultiLineString') {
-                        return { color: '#38bdf8', weight: 3, opacity: 0.98, lineCap: 'round', lineJoin: 'round' };
-                    }
-                    const c = Number(f.properties?.confidence || 0.5);
-                    return { color: '#22c55e', weight: 2, opacity: 0.95, fillColor: '#22c55e', fillOpacity: 0.15 + c * 0.35 };
-                },
-                onEachFeature: function(f, layer) {
-                    const p = f.properties || {}, conf = ((p.confidence || 0) * 100).toFixed(1), cls = p.class_name || 'object', iid = p.instance_id !== undefined ? p.instance_id : '—';
-                    const isLine = f?.geometry?.type === 'LineString' || f?.geometry?.type === 'MultiLineString' || p.centerline;
-                    const metricRow = isLine ? `<div>Length: <b>${Math.round(p.length_m || 0)}</b> m</div>` : `<div>Area: <b>${Math.round(p.area_px || p.area || p.area_m2 || 0)}</b> px</div>`;
-                    layer.bindPopup(`<div style="font-family:'Segoe UI',monospace;font-size:12px;color:#e2e8f0;background:#0f172a;padding:6px 10px;border-radius:4px;"><div style="font-weight:700;color:${isLine ? '#38bdf8' : '#22c55e'};margin-bottom:2px;">${cls}${isLine ? ' (centerline)' : ''}</div><div>Segment: <b>#${iid}</b></div><div>Confidence: <b style="color:#34d399;">${conf}%</b></div>${metricRow}</div>`);
-                    layer.on('mouseover', function() { this.openPopup(); });
-                }
-            }).addTo(mapPredict);
+            predictResultLayer = createPredictGeoJsonLayer(geojson);
         }
     }
     if (typeof renderPredictResults === 'function') renderPredictResults(geojson, {});
