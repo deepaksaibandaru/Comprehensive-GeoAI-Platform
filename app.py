@@ -3706,6 +3706,44 @@ async def api_predict_upload_aoi_shapefile(files: Optional[List[UploadFile]] = F
         return JSONResponse({"success": False, "error": f"Failed to parse shapefile: {str(e)}"}, status_code=500)
 
 
+def _compute_aoi_coverage_stats(features, aoi_shape):
+    """Compute road/foreground polygon union area percentage inside an AOI geometry."""
+    if aoi_shape is None or aoi_shape.is_empty:
+        return 0.0, 0.0, 0.0
+    try:
+        from shapely.geometry import shape as to_shape
+        from shapely.ops import transform as shapely_transform
+
+        lat0 = float(aoi_shape.centroid.y)
+        kx = 111320.0 * math.cos(math.radians(lat0))
+        ky = 111320.0
+        to_m = lambda x, y, z=None: (x * kx, y * ky)
+        aoi_m = shapely_transform(to_m, aoi_shape)
+        if not aoi_m.is_valid:
+            aoi_m = aoi_m.buffer(0)
+        aoi_area_m2 = float(aoi_m.area)
+        if aoi_area_m2 <= 0.0:
+            return 0.0, 0.0, 0.0
+
+        polys_m = []
+        for feat in (features or []):
+            geom = (feat or {}).get("geometry")
+            if not geom or geom.get("type") not in ("Polygon", "MultiPolygon"):
+                continue
+            g_m = shapely_transform(to_m, to_shape(geom))
+            if not g_m.is_valid:
+                g_m = g_m.buffer(0)
+            if not g_m.is_empty:
+                clipped_m = g_m.intersection(aoi_m)
+                if not clipped_m.is_empty:
+                    polys_m.append(clipped_m)
+        covered_area_m2 = float(unary_union(polys_m).area) if polys_m else 0.0
+        coverage_pct = round(min(100.0, max(0.0, (covered_area_m2 / aoi_area_m2) * 100.0)), 2)
+        return coverage_pct, round(covered_area_m2, 2), round(aoi_area_m2, 2)
+    except Exception:
+        return 0.0, 0.0, 0.0
+
+
 @app.post("/predict", dependencies=[Depends(require_api_key)])
 async def predict_compat(data: Dict):
     prediction_started_at = time.perf_counter()
@@ -4241,6 +4279,14 @@ async def predict_compat(data: Dict):
             except Exception as clip_err:
                 print(f"[PREDICT] AOI clipping error: {clip_err}", flush=True)
             
+        coverage_ref_shape = aoi_clip_shape if (aoi_clip_shape is not None and not aoi_clip_shape.is_empty) else None
+        if coverage_ref_shape is None and bounds and all(k in bounds for k in ("west", "south", "east", "north")):
+            try:
+                coverage_ref_shape = box(float(bounds["west"]), float(bounds["south"]), float(bounds["east"]), float(bounds["north"]))
+            except Exception:
+                coverage_ref_shape = None
+        coverage_pct, covered_area_m2, aoi_area_m2 = _compute_aoi_coverage_stats(features, coverage_ref_shape)
+
         # Clean RFC 7946 GeoJSON: no top-level crs property (standard requires EPSG:4326 without crs tag)
         geojson = {"type": "FeatureCollection", "features": features}
         out_dir = os.path.join("labels", safe_label, "evaluation", "geojson"); os.makedirs(out_dir, exist_ok=True)
@@ -4280,7 +4326,7 @@ async def predict_compat(data: Dict):
                 print(f"[predict] Shapefile export warning: {shp_err}")
         
         max_conf = round(float(np.max(score_np)), 4) if (is_detector and len(score_np)) else None
-        return JSONResponse({"success": True, "geojson": geojson, "num_objects": len(features), "max_confidence": max_conf, "raw_candidate_count": int(len(score_np)) if is_detector else None, "duration_seconds": round(time.perf_counter() - prediction_started_at, 2), "shp_url": shp_url, "raster_bounds": raster_bounds, "is_geotiff": is_geotiff_mode, "model": {"checkpoint": os.path.basename(os.path.abspath(model_path)), "epoch": meta.get("epoch", "unknown"), "architecture": meta.get("architecture", model_type), "model_type": model_type, "mode": mode, "tile_size": tile_size, "threshold": threshold, "min_area": min_area, "smooth_sigma": smooth_sigma, "simplify_tolerance": simplify_tolerance, "morph_close": morph_close}, "diagnostics": {"native_detector": is_detector, "semantic_tiles_processed": tiles_processed if not is_detector else None, "semantic_foreground_pixels": foreground_pixels if not is_detector else None, "semantic_foreground_ratio": foreground_ratio if not is_detector else None, "semantic_components_kept": components_kept if not is_detector else None, "semantic_components_removed": components_removed if not is_detector else None, "postprocessing": ({"smooth_sigma": smooth_sigma, "simplify_tolerance": simplify_tolerance, "morph_close": morph_close, "min_area": min_area} if not is_detector else None), "raw_detector_instances": raw_count if is_detector else None, "aoi_clip": ({"kept": len(features), "dropped": dropped} if dropped or aoi_bounds else None)}})
+        return JSONResponse({"success": True, "geojson": geojson, "num_objects": len(features), "coverage_pct": coverage_pct, "covered_area_m2": covered_area_m2, "aoi_area_m2": aoi_area_m2, "max_confidence": max_conf, "raw_candidate_count": int(len(score_np)) if is_detector else None, "duration_seconds": round(time.perf_counter() - prediction_started_at, 2), "shp_url": shp_url, "raster_bounds": raster_bounds, "is_geotiff": is_geotiff_mode, "model": {"checkpoint": os.path.basename(os.path.abspath(model_path)), "epoch": meta.get("epoch", "unknown"), "architecture": meta.get("architecture", model_type), "model_type": model_type, "mode": mode, "tile_size": tile_size, "threshold": threshold, "min_area": min_area, "smooth_sigma": smooth_sigma, "simplify_tolerance": simplify_tolerance, "morph_close": morph_close}, "diagnostics": {"native_detector": is_detector, "semantic_tiles_processed": tiles_processed if not is_detector else None, "semantic_foreground_pixels": foreground_pixels if not is_detector else None, "semantic_foreground_ratio": foreground_ratio if not is_detector else None, "semantic_components_kept": components_kept if not is_detector else None, "semantic_components_removed": components_removed if not is_detector else None, "postprocessing": ({"smooth_sigma": smooth_sigma, "simplify_tolerance": simplify_tolerance, "morph_close": morph_close, "min_area": min_area} if not is_detector else None), "raw_detector_instances": raw_count if is_detector else None, "aoi_clip": ({"kept": len(features), "dropped": dropped} if dropped or aoi_bounds else None)}})
     except HTTPException: raise
     except Exception as e:
         traceback.print_exc(); return JSONResponse({"success": False, "error": str(e)}, status_code=500)

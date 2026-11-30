@@ -162,6 +162,8 @@ let projectsData = [];
 let selectedSaveFolder = './models/saved';
 let lastPredictionGeojson = null;
 let lastPredictionShp = null;
+let lastPredictionCoveragePct = null;
+let lastPredictionCoverageMeta = null;
 let currentBackbone = 'unet';
 let currentMode = 'binary';
 let lastEvaluateMetrics = null;
@@ -2188,20 +2190,60 @@ function setPredictSource(src) {
     }
 }
 
+function getPredictCoveragePctText() {
+    const pct = Number(lastPredictionCoveragePct);
+    return Number.isFinite(pct) ? pct.toFixed(1) : '0.0';
+}
+
+function updatePredictMetricDisplay(count, { updateStatus = true } = {}) {
+    const featureType = document.getElementById('postProcessType')?.value || 'none';
+    const isRoads = featureType === 'roads';
+    const labelEl = document.getElementById('predictCountLabel');
+    const valEl = document.getElementById('predictObjectCount');
+    const ps = document.getElementById('predictStatus');
+    const hasPred = !!(lastPredictionGeojson && Array.isArray(lastPredictionGeojson.features));
+
+    if (isRoads) {
+        const pctStr = hasPred ? `${getPredictCoveragePctText()}%` : '0%';
+        if (labelEl) labelEl.textContent = 'Road Coverage:';
+        if (valEl) valEl.textContent = pctStr;
+        if (updateStatus && ps && hasPred) { ps.textContent = `✅ ${pctStr} roads`; ps.style.color = '#34d399'; }
+    } else {
+        if (labelEl) labelEl.textContent = 'Objects:';
+        if (valEl) valEl.textContent = String(count);
+        if (updateStatus && ps && hasPred) { ps.textContent = `✅ ${count} objects`; ps.style.color = '#34d399'; }
+    }
+}
+
+function buildRoadsSummaryHtml(count) {
+    const pctStr = getPredictCoveragePctText();
+    const meta = lastPredictionCoverageMeta || {};
+    const aoiHa = meta.aoi_area_m2 > 0 ? (meta.aoi_area_m2 / 10000).toFixed(2) : null;
+    const roadHa = meta.aoi_area_m2 > 0 ? (meta.covered_area_m2 / 10000).toFixed(2) : null;
+    const areaTxt = (aoiHa && roadHa) ? ` (${roadHa} / ${aoiHa} ha)` : '';
+    return `<span style="color:#34d399;">Roads: <b>${pctStr}%</b> of AOI covered${areaTxt}</span>`;
+}
+
 function handlePredictionResponse(d, predictionStartedAt, ps) {
     lastPredictionGeojson = d.geojson;
     lastPredictionShp = d.shp_url || d.shp_path;
     originalPredictionGeojson = d.geojson ? JSON.parse(JSON.stringify(d.geojson)) : null;
     originalPredictionShp = lastPredictionShp || null;
+    const diagRatio = d?.diagnostics?.semantic_foreground_ratio;
+    lastPredictionCoveragePct = Number.isFinite(Number(d.coverage_pct)) ? Number(d.coverage_pct) : (Number.isFinite(Number(diagRatio)) ? Number(diagRatio) * 100 : 0);
+    lastPredictionCoverageMeta = { coverage_pct: lastPredictionCoveragePct, covered_area_m2: Number(d.covered_area_m2 || 0), aoi_area_m2: Number(d.aoi_area_m2 || 0) };
     const summaryEl = document.getElementById('postProcessSummary'); if (summaryEl) summaryEl.innerHTML = '';
     const shpBtn = document.getElementById('predictShpBtn');
     if (shpBtn) { shpBtn.style.display = lastPredictionShp ? 'block' : 'none'; }
     const count = d.geojson ? d.geojson.features.length : 0;
-    const objEl = document.getElementById('predictObjectCount');
-    if (objEl) objEl.textContent = count;
-    if (ps) { ps.textContent = `✅ ${count} objects`; ps.style.color = '#34d399'; }
+    const featureType = document.getElementById('postProcessType')?.value || 'none';
+    updatePredictMetricDisplay(count, { updateStatus: true });
     const elapsedSeconds = Number.isFinite(Number(d.duration_seconds)) ? Number(d.duration_seconds) : Math.max(0, (Date.now() - predictionStartedAt) / 1000);
-    addLog('success', `Prediction completed in ${elapsedSeconds.toFixed(1)}s: ${count} objects detected`);
+    if (featureType === 'roads') {
+        addLog('success', `Prediction completed in ${elapsedSeconds.toFixed(1)}s: ${getPredictCoveragePctText()}% road coverage in AOI (${count} segments)`);
+    } else {
+        addLog('success', `Prediction completed in ${elapsedSeconds.toFixed(1)}s: ${count} objects detected`);
+    }
     if (predictResultLayer) { mapPredict.removeLayer(predictResultLayer); predictResultLayer = null; }
     if (count > 0 && d.geojson) {
         predictResultLayer = L.geoJSON(d.geojson, {
@@ -2230,7 +2272,11 @@ function handlePredictionResponse(d, predictionStartedAt, ps) {
     if (count > 0 && ppType === 'buildings') {
         applyPostProcessing(true);
     } else if (ppSummaryEl) {
-        ppSummaryEl.innerHTML = count > 0 ? `<span style="color:#94a3b8;">Mode: ${ppType} (raw output)</span>` : '';
+        if (ppType === 'roads') {
+            ppSummaryEl.innerHTML = buildRoadsSummaryHtml(count);
+        } else {
+            ppSummaryEl.innerHTML = count > 0 ? `<span style="color:#94a3b8;">Mode: ${ppType} (raw output)</span>` : '';
+        }
     }
 }
 
@@ -2452,7 +2498,9 @@ function renderPredictResults(geojson, meta) {
         return;
     }
     const feats = [...geojson.features].sort((a, b) => (b.properties?.confidence || 0) - (a.properties?.confidence || 0));
-    let html = `<div style="font-size:10px;color:#64748b;margin-bottom:6px;padding-bottom:4px;border-bottom:1px solid #1e293b;">${feats.length} object${feats.length === 1 ? '' : 's'} detected</div>`;
+    const isRoads = (document.getElementById('postProcessType')?.value || '') === 'roads';
+    const hdrTxt = isRoads ? `${getPredictCoveragePctText()}% road coverage in AOI (${feats.length} segment${feats.length === 1 ? '' : 's'})` : `${feats.length} object${feats.length === 1 ? '' : 's'} detected`;
+    let html = `<div style="font-size:10px;color:#64748b;margin-bottom:6px;padding-bottom:4px;border-bottom:1px solid #1e293b;">${hdrTxt}</div>`;
     feats.forEach((f, i) => { const p = f.properties || {}, conf = ((p.confidence || 0) * 100).toFixed(1), area = Math.round(p.area || 0), cls = p.class_name || 'default', confColor = conf >= 70 ? '#34d399' : conf >= 50 ? '#fbbf24' : '#f87171'; html += `<div class="predict-result-row" style="display:flex;align-items:center;gap:6px;padding:5px 6px;border-bottom:1px solid #1e293b;font-size:10px;color:#e2e8f0;cursor:pointer;transition:background 0.15s;" onmouseover="this.style.background='#1e293b'" onmouseout="this.style.background='transparent'" onclick="zoomToPrediction(${i})"><span style="display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;border-radius:3px;background:#1e293b;color:#4ecdc4;font-size:9px;font-weight:700;">${i + 1}</span><span style="flex:1;color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${cls}</span><span style="color:${confColor};font-weight:700;">${conf}%</span><span style="color:#64748b;font-size:9px;">${area}px</span></div>`; });
     panel.innerHTML = html; window.__lastPredFeatures = feats;
 }
@@ -2464,7 +2512,8 @@ function clearPrediction() {
     if (lastPredictMaskLayer) { mapPredict.removeLayer(lastPredictMaskLayer); lastPredictMaskLayer = null; }
     lastPredictionGeojson = null; lastPredictionShp = null;
     originalPredictionGeojson = null; originalPredictionShp = null;
-    document.getElementById('predictObjectCount').textContent = '0';
+    lastPredictionCoveragePct = null; lastPredictionCoverageMeta = null;
+    updatePredictMetricDisplay(0, { updateStatus: false });
     const summaryEl = document.getElementById('postProcessSummary'); if (summaryEl) summaryEl.innerHTML = '';
     document.getElementById('predictResults').innerHTML = '<p style="color:#64748b;font-size:11px;">No predictions yet</p>';
     document.getElementById('predictStatusText').textContent = 'Pan to any region, or draw an AOI';
@@ -2476,7 +2525,7 @@ function _updatePredictMapWithGeojson(geojson, shpUrl) {
     lastPredictionGeojson = geojson;
     if (shpUrl) lastPredictionShp = shpUrl;
 
-    const objEl = document.getElementById('predictObjectCount'); if (objEl) objEl.textContent = count;
+    updatePredictMetricDisplay(count, { updateStatus: false });
     const shpBtn = document.getElementById('predictShpBtn'); if (shpBtn) shpBtn.style.display = lastPredictionShp ? 'block' : 'none';
 
     if (mapPredict) {
@@ -2533,6 +2582,7 @@ function onPostProcessTypeChange() {
     const summaryEl = document.getElementById('postProcessSummary');
 
     if (!srcGeojson || !srcGeojson.features || srcGeojson.features.length === 0) {
+        updatePredictMetricDisplay(0, { updateStatus: false });
         const preset = PREDICT_FEATURE_PRESETS[featureType];
         const presetTxt = preset ? ` (Preset: ${preset.targetRes}m GSD, ${preset.tileSize}px tile, conf ${preset.threshold.toFixed(2)})` : '';
         if (summaryEl) summaryEl.innerHTML = `<span style="color:#94a3b8;">Selected: <b>${featureType}</b>${presetTxt}.</span>`;
@@ -2544,11 +2594,15 @@ function onPostProcessTypeChange() {
     } else {
         const restored = JSON.parse(JSON.stringify(srcGeojson));
         _updatePredictMapWithGeojson(restored, originalPredictionShp);
-        const ps = document.getElementById('predictStatus');
-        if (ps) { ps.textContent = `✅ ${restored.features.length} objects`; ps.style.color = '#34d399'; }
-        const label = featureType === 'none' ? 'None (Raw)' : (featureType === 'storage_tanks' ? 'Storage Tanks' : 'Roads');
-        if (summaryEl) summaryEl.innerHTML = `<span style="color:#94a3b8;">${label}: showing raw output (${restored.features.length} objects).</span>`;
-        addLog('info', `Post Processing set to ${label} — showing raw prediction output (${restored.features.length} objects).`);
+        updatePredictMetricDisplay(restored.features.length, { updateStatus: true });
+        if (featureType === 'roads') {
+            if (summaryEl) summaryEl.innerHTML = buildRoadsSummaryHtml(restored.features.length);
+            addLog('info', `Post Processing set to Roads — ${getPredictCoveragePctText()}% of AOI covered (${restored.features.length} segments).`);
+        } else {
+            const label = featureType === 'none' ? 'None (Raw)' : 'Storage Tanks';
+            if (summaryEl) summaryEl.innerHTML = `<span style="color:#94a3b8;">${label}: showing raw output (${restored.features.length} objects).</span>`;
+            addLog('info', `Post Processing set to ${label} — showing raw prediction output (${restored.features.length} objects).`);
+        }
     }
 }
 

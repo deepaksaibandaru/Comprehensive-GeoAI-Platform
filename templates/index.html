@@ -619,7 +619,7 @@
                             </div>
                             <div class="status-bar">
                                 <span class="status-text" id="predictStatusText">Pan to any region, or draw an AOI</span>
-                                <span class="info-item"><span class="label">Objects:</span><span class="value" id="predictObjectCount">0</span></span>
+                                <span class="info-item"><span class="label" id="predictCountLabel">Objects:</span><span class="value" id="predictObjectCount">0</span></span>
                                 <span class="info-item"><span class="label">Threshold:</span><span class="value" id="predictThresholdDisplay">0.5</span></span>
                             </div>
                         </div>
@@ -880,7 +880,7 @@
         </div>
     </div>
 
-    <script src="/static/app.js?v=geoai-samroad-finetune-20261130-v12"></script>
+    <script src="/static/app.js?v=geoai-road-coverage-pct-20261130-v13"></script>
     <script>
     // Direct global definition for shapefile upload & AOI management (bypasses browser caching)
     window.handlePredictShpUpload = function(event) {
