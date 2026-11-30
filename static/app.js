@@ -164,6 +164,8 @@ let lastPredictionGeojson = null;
 let lastPredictionShp = null;
 let lastPredictionCoveragePct = null;
 let lastPredictionCoverageMeta = null;
+let lastRoadCenterlinesGeojson = null;
+let lastRoadCenterlinesShp = null;
 let currentBackbone = 'unet';
 let currentMode = 'binary';
 let lastEvaluateMetrics = null;
@@ -2229,6 +2231,8 @@ function handlePredictionResponse(d, predictionStartedAt, ps) {
     lastPredictionShp = d.shp_url || d.shp_path;
     originalPredictionGeojson = d.geojson ? JSON.parse(JSON.stringify(d.geojson)) : null;
     originalPredictionShp = lastPredictionShp || null;
+    lastRoadCenterlinesGeojson = null;
+    lastRoadCenterlinesShp = null;
     const diagRatio = d?.diagnostics?.semantic_foreground_ratio;
     lastPredictionCoveragePct = Number.isFinite(Number(d.coverage_pct)) ? Number(d.coverage_pct) : (Number.isFinite(Number(diagRatio)) ? Number(diagRatio) * 100 : 0);
     lastPredictionCoverageMeta = { coverage_pct: lastPredictionCoveragePct, covered_area_m2: Number(d.covered_area_m2 || 0), aoi_area_m2: Number(d.aoi_area_m2 || 0) };
@@ -2271,12 +2275,13 @@ function handlePredictionResponse(d, predictionStartedAt, ps) {
     const ppSummaryEl = document.getElementById('postProcessSummary');
     if (count > 0 && ppType === 'buildings') {
         applyPostProcessing(true);
-    } else if (ppSummaryEl) {
-        if (ppType === 'roads') {
-            ppSummaryEl.innerHTML = buildRoadsSummaryHtml(count);
-        } else {
-            ppSummaryEl.innerHTML = count > 0 ? `<span style="color:#94a3b8;">Mode: ${ppType} (raw output)</span>` : '';
+    } else if (ppType === 'roads') {
+        if (ppSummaryEl) ppSummaryEl.innerHTML = buildRoadsSummaryHtml(count);
+        if (count > 0 && document.getElementById('showRoadCenterlines')?.checked) {
+            onRoadCenterlinesToggle();
         }
+    } else if (ppSummaryEl) {
+        ppSummaryEl.innerHTML = count > 0 ? `<span style="color:#94a3b8;">Mode: ${ppType} (raw output)</span>` : '';
     }
 }
 
@@ -2499,13 +2504,14 @@ function renderPredictResults(geojson, meta) {
     }
     const feats = [...geojson.features].sort((a, b) => (b.properties?.confidence || 0) - (a.properties?.confidence || 0));
     const isRoads = (document.getElementById('postProcessType')?.value || '') === 'roads';
-    const hdrTxt = isRoads ? `${getPredictCoveragePctText()}% road coverage in AOI (${feats.length} segment${feats.length === 1 ? '' : 's'})` : `${feats.length} object${feats.length === 1 ? '' : 's'} detected`;
+    const isCenterlineView = isRoads && !!document.getElementById('showRoadCenterlines')?.checked && feats.some(f => f?.geometry?.type === 'LineString' || f?.geometry?.type === 'MultiLineString');
+    const hdrTxt = isRoads ? `${getPredictCoveragePctText()}% road coverage in AOI (${feats.length} ${isCenterlineView ? 'centerline' : 'segment'}${feats.length === 1 ? '' : 's'})` : `${feats.length} object${feats.length === 1 ? '' : 's'} detected`;
     let html = `<div style="font-size:10px;color:#64748b;margin-bottom:6px;padding-bottom:4px;border-bottom:1px solid #1e293b;">${hdrTxt}</div>`;
-    feats.forEach((f, i) => { const p = f.properties || {}, conf = ((p.confidence || 0) * 100).toFixed(1), area = Math.round(p.area || 0), cls = p.class_name || 'default', confColor = conf >= 70 ? '#34d399' : conf >= 50 ? '#fbbf24' : '#f87171'; html += `<div class="predict-result-row" style="display:flex;align-items:center;gap:6px;padding:5px 6px;border-bottom:1px solid #1e293b;font-size:10px;color:#e2e8f0;cursor:pointer;transition:background 0.15s;" onmouseover="this.style.background='#1e293b'" onmouseout="this.style.background='transparent'" onclick="zoomToPrediction(${i})"><span style="display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;border-radius:3px;background:#1e293b;color:#4ecdc4;font-size:9px;font-weight:700;">${i + 1}</span><span style="flex:1;color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${cls}</span><span style="color:${confColor};font-weight:700;">${conf}%</span><span style="color:#64748b;font-size:9px;">${area}px</span></div>`; });
+    feats.forEach((f, i) => { const p = f.properties || {}, conf = ((p.confidence || 0) * 100).toFixed(1), sizeTxt = (p.centerline && p.length_m !== undefined) ? `${Math.round(p.length_m)}m` : `${Math.round(p.area || 0)}px`, cls = p.class_name || 'default', confColor = conf >= 70 ? '#34d399' : conf >= 50 ? '#fbbf24' : '#f87171'; html += `<div class="predict-result-row" style="display:flex;align-items:center;gap:6px;padding:5px 6px;border-bottom:1px solid #1e293b;font-size:10px;color:#e2e8f0;cursor:pointer;transition:background 0.15s;" onmouseover="this.style.background='#1e293b'" onmouseout="this.style.background='transparent'" onclick="zoomToPrediction(${i})"><span style="display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;border-radius:3px;background:#1e293b;color:#4ecdc4;font-size:9px;font-weight:700;">${i + 1}</span><span style="flex:1;color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${cls}</span><span style="color:${confColor};font-weight:700;">${conf}%</span><span style="color:#64748b;font-size:9px;">${sizeTxt}</span></div>`; });
     panel.innerHTML = html; window.__lastPredFeatures = feats;
 }
 
-function zoomToPrediction(idx) { const feats = window.__lastPredFeatures; if (!feats || !feats[idx] || !predictResultLayer || !mapPredict) return; const target = feats[idx], tp = target.properties || {}; let found = false; predictResultLayer.eachLayer(function(layer) { if (found) return; const lp = layer.feature?.properties; if (!lp) return; if (lp.confidence === tp.confidence && lp.area === tp.area && lp.class_name === tp.class_name) { try { const b = layer.getBounds(); if (b.isValid()) mapPredict.fitBounds(b, {padding:[120,120], maxZoom:18}); layer.openPopup(); found = true; } catch(e) {} } }); }
+function zoomToPrediction(idx) { const feats = window.__lastPredFeatures; if (!feats || !feats[idx] || !predictResultLayer || !mapPredict) return; const target = feats[idx], tp = target.properties || {}; let found = false; predictResultLayer.eachLayer(function(layer) { if (found) return; const lp = layer.feature?.properties; if (!lp) return; if (lp.confidence === tp.confidence && lp.area === tp.area && lp.class_name === tp.class_name && lp.length_m === tp.length_m) { try { const b = layer.getBounds(); if (b.isValid()) mapPredict.fitBounds(b, {padding:[120,120], maxZoom:18}); layer.openPopup(); found = true; } catch(e) {} } }); }
 
 function clearPrediction() {
     if (predictResultLayer) { mapPredict.removeLayer(predictResultLayer); predictResultLayer = null; }
@@ -2513,6 +2519,7 @@ function clearPrediction() {
     lastPredictionGeojson = null; lastPredictionShp = null;
     originalPredictionGeojson = null; originalPredictionShp = null;
     lastPredictionCoveragePct = null; lastPredictionCoverageMeta = null;
+    lastRoadCenterlinesGeojson = null; lastRoadCenterlinesShp = null;
     updatePredictMetricDisplay(0, { updateStatus: false });
     const summaryEl = document.getElementById('postProcessSummary'); if (summaryEl) summaryEl.innerHTML = '';
     document.getElementById('predictResults').innerHTML = '<p style="color:#64748b;font-size:11px;">No predictions yet</p>';
@@ -2523,7 +2530,7 @@ function clearPrediction() {
 function _updatePredictMapWithGeojson(geojson, shpUrl) {
     const count = (geojson && geojson.features) ? geojson.features.length : 0;
     lastPredictionGeojson = geojson;
-    if (shpUrl) lastPredictionShp = shpUrl;
+    lastPredictionShp = shpUrl || null;
 
     updatePredictMetricDisplay(count, { updateStatus: false });
     const shpBtn = document.getElementById('predictShpBtn'); if (shpBtn) shpBtn.style.display = lastPredictionShp ? 'block' : 'none';
@@ -2533,12 +2540,18 @@ function _updatePredictMapWithGeojson(geojson, shpUrl) {
         if (count > 0 && geojson) {
             predictResultLayer = L.geoJSON(geojson, {
                 style: function(f) {
+                    const gType = f?.geometry?.type || '';
+                    if (gType === 'LineString' || gType === 'MultiLineString') {
+                        return { color: '#38bdf8', weight: 3, opacity: 0.98, lineCap: 'round', lineJoin: 'round' };
+                    }
                     const c = Number(f.properties?.confidence || 0.5);
                     return { color: '#22c55e', weight: 2, opacity: 0.95, fillColor: '#22c55e', fillOpacity: 0.15 + c * 0.35 };
                 },
                 onEachFeature: function(f, layer) {
-                    const p = f.properties || {}, conf = ((p.confidence || 0) * 100).toFixed(1), area = Math.round(p.area_px || p.area || p.area_m2 || 0), cls = p.class_name || 'object', iid = p.instance_id !== undefined ? p.instance_id : '—';
-                    layer.bindPopup(`<div style="font-family:'Segoe UI',monospace;font-size:12px;color:#e2e8f0;background:#0f172a;padding:6px 10px;border-radius:4px;"><div style="font-weight:700;color:#22c55e;margin-bottom:2px;">${cls}</div><div>Instance: <b>#${iid}</b></div><div>Confidence: <b style="color:#34d399;">${conf}%</b></div><div>Area: <b>${area}</b> px</div></div>`);
+                    const p = f.properties || {}, conf = ((p.confidence || 0) * 100).toFixed(1), cls = p.class_name || 'object', iid = p.instance_id !== undefined ? p.instance_id : '—';
+                    const isLine = f?.geometry?.type === 'LineString' || f?.geometry?.type === 'MultiLineString' || p.centerline;
+                    const metricRow = isLine ? `<div>Length: <b>${Math.round(p.length_m || 0)}</b> m</div>` : `<div>Area: <b>${Math.round(p.area_px || p.area || p.area_m2 || 0)}</b> px</div>`;
+                    layer.bindPopup(`<div style="font-family:'Segoe UI',monospace;font-size:12px;color:#e2e8f0;background:#0f172a;padding:6px 10px;border-radius:4px;"><div style="font-weight:700;color:${isLine ? '#38bdf8' : '#22c55e'};margin-bottom:2px;">${cls}${isLine ? ' (centerline)' : ''}</div><div>Segment: <b>#${iid}</b></div><div>Confidence: <b style="color:#34d399;">${conf}%</b></div>${metricRow}</div>`);
                     layer.on('mouseover', function() { this.openPopup(); });
                 }
             }).addTo(mapPredict);
@@ -2553,7 +2566,70 @@ const PREDICT_FEATURE_PRESETS = {
     roads:         { targetRes: 0.5, tileSize: 512, threshold: 0.50, nmsThreshold: 0.10, maxSize: 0, minSize: 0 },
 };
 
+function updateRoadCenterlinesVisibility(featureType) {
+    const row = document.getElementById('roadCenterlinesRow');
+    const cb = document.getElementById('showRoadCenterlines');
+    const isRoads = (featureType || document.getElementById('postProcessType')?.value || '') === 'roads';
+    if (row) row.style.display = isRoads ? 'flex' : 'none';
+    if (!isRoads && cb) cb.checked = false;
+}
+
+function onRoadCenterlinesToggle() {
+    const featureType = document.getElementById('postProcessType')?.value || 'none';
+    if (featureType !== 'roads') return;
+    const cb = document.getElementById('showRoadCenterlines');
+    const checked = !!(cb && cb.checked);
+    const srcGeojson = originalPredictionGeojson || lastPredictionGeojson;
+    const summaryEl = document.getElementById('postProcessSummary');
+    const ps = document.getElementById('predictStatus');
+
+    if (!srcGeojson || !srcGeojson.features || srcGeojson.features.length === 0) {
+        updatePredictMetricDisplay(0, { updateStatus: false });
+        return;
+    }
+
+    if (!checked) {
+        const restored = JSON.parse(JSON.stringify(srcGeojson));
+        _updatePredictMapWithGeojson(restored, originalPredictionShp);
+        updatePredictMetricDisplay(restored.features.length, { updateStatus: true });
+        if (summaryEl) summaryEl.innerHTML = buildRoadsSummaryHtml(restored.features.length);
+        addLog('info', `Road centerlines unchecked — restored polygon output (${getPredictCoveragePctText()}% road coverage).`);
+        return;
+    }
+
+    if (lastRoadCenterlinesGeojson && Array.isArray(lastRoadCenterlinesGeojson.features)) {
+        const cached = JSON.parse(JSON.stringify(lastRoadCenterlinesGeojson));
+        _updatePredictMapWithGeojson(cached, lastRoadCenterlinesShp || originalPredictionShp);
+        updatePredictMetricDisplay(cached.features.length, { updateStatus: true });
+        if (summaryEl) summaryEl.innerHTML = buildRoadsSummaryHtml(cached.features.length) + ` • ${cached.features.length} centerlines`;
+        return;
+    }
+
+    if (ps) { ps.textContent = '⏳ Extracting centerlines...'; ps.style.color = '#fbbf24'; }
+    fetch('/api/postprocess/road-centerlines', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ geojson: srcGeojson })
+    })
+    .then(async r => { const d = await r.json(); if (!r.ok || !d.success) throw new Error(d.error || `HTTP ${r.status}`); return d; })
+    .then(d => {
+        if (!cb || !cb.checked || (document.getElementById('postProcessType')?.value || '') !== 'roads') return;
+        lastRoadCenterlinesGeojson = d.geojson;
+        lastRoadCenterlinesShp = d.shp_url || null;
+        _updatePredictMapWithGeojson(JSON.parse(JSON.stringify(d.geojson)), lastRoadCenterlinesShp || originalPredictionShp);
+        updatePredictMetricDisplay(d.num_lines || 0, { updateStatus: true });
+        if (summaryEl) summaryEl.innerHTML = buildRoadsSummaryHtml(d.num_lines || 0) + ` • ${d.num_lines || 0} centerlines`;
+        addLog('success', `Road centerlines extracted: ${d.num_lines || 0} straight axes (${d.total_length_m || 0} m) • ${getPredictCoveragePctText()}% road coverage`);
+    })
+    .catch(e => {
+        if (cb) cb.checked = false;
+        updatePredictMetricDisplay(srcGeojson.features.length, { updateStatus: true });
+        addLog('error', 'Centerline extraction error: ' + e.message);
+    });
+}
+
 function applyPredictFeaturePreset(featureType) {
+    updateRoadCenterlinesVisibility(featureType);
     const preset = PREDICT_FEATURE_PRESETS[featureType];
     if (!preset) return;
     setPredictResolution(preset.targetRes);
@@ -2577,6 +2653,7 @@ function applyPredictFeaturePreset(featureType) {
 
 function onPostProcessTypeChange() {
     const featureType = document.getElementById('postProcessType')?.value || 'none';
+    updateRoadCenterlinesVisibility(featureType);
     applyPredictFeaturePreset(featureType);
     const srcGeojson = originalPredictionGeojson || lastPredictionGeojson;
     const summaryEl = document.getElementById('postProcessSummary');
@@ -2591,18 +2668,23 @@ function onPostProcessTypeChange() {
 
     if (featureType === 'buildings') {
         applyPostProcessing(false);
+    } else if (featureType === 'roads') {
+        if (document.getElementById('showRoadCenterlines')?.checked) {
+            onRoadCenterlinesToggle();
+        } else {
+            const restored = JSON.parse(JSON.stringify(srcGeojson));
+            _updatePredictMapWithGeojson(restored, originalPredictionShp);
+            updatePredictMetricDisplay(restored.features.length, { updateStatus: true });
+            if (summaryEl) summaryEl.innerHTML = buildRoadsSummaryHtml(restored.features.length);
+            addLog('info', `Post Processing set to Roads — ${getPredictCoveragePctText()}% of AOI covered (${restored.features.length} segments).`);
+        }
     } else {
         const restored = JSON.parse(JSON.stringify(srcGeojson));
         _updatePredictMapWithGeojson(restored, originalPredictionShp);
         updatePredictMetricDisplay(restored.features.length, { updateStatus: true });
-        if (featureType === 'roads') {
-            if (summaryEl) summaryEl.innerHTML = buildRoadsSummaryHtml(restored.features.length);
-            addLog('info', `Post Processing set to Roads — ${getPredictCoveragePctText()}% of AOI covered (${restored.features.length} segments).`);
-        } else {
-            const label = featureType === 'none' ? 'None (Raw)' : 'Storage Tanks';
-            if (summaryEl) summaryEl.innerHTML = `<span style="color:#94a3b8;">${label}: showing raw output (${restored.features.length} objects).</span>`;
-            addLog('info', `Post Processing set to ${label} — showing raw prediction output (${restored.features.length} objects).`);
-        }
+        const label = featureType === 'none' ? 'None (Raw)' : 'Storage Tanks';
+        if (summaryEl) summaryEl.innerHTML = `<span style="color:#94a3b8;">${label}: showing raw output (${restored.features.length} objects).</span>`;
+        addLog('info', `Post Processing set to ${label} — showing raw prediction output (${restored.features.length} objects).`);
     }
 }
 
@@ -2853,4 +2935,4 @@ function clearPredictAoi() {
 window.handlePredictShpUpload = handlePredictShpUpload;
 window.clearPredictAoi = clearPredictAoi;
 window.toggleDrawAoiMode = toggleDrawAoiMode; window.handleAoiCreated = handleAoiCreated; window.zoomToAoi = zoomToAoi; window.toggleEditAoi = toggleEditAoi; window.deleteUserAoi = deleteUserAoi; window.clearAllUserAois = clearAllUserAois; window.toggleClusterOptions = toggleClusterOptions; window.executeClusterAOIs = executeClusterAOIs;
-window.selectProject = selectProject; window.deleteProject = deleteProject; window.showCreateProject = showCreateProject; window.closeCreateProject = closeCreateProject; window.createProjectFromNewModal = createProjectFromNewModal; window.createNewLabel = createNewLabel; window.selectLabel = selectLabel; window.startTraining = startTraining; window.stopTraining = stopTraining; window.runOverfitTest = runOverfitTest; window.loadModel = loadModel; window.deleteModel = deleteModel; window.showLoadModelDialog = showLoadModelDialog; window.evaluateModel = evaluateModel; window.clearEvaluationMetrics = clearEvaluationMetrics; window.drawEvaluationPolygons = drawEvaluationPolygons; window.runPrediction = runPrediction; window.runBatchPredict = runBatchPredict; window.clearPrediction = clearPrediction; window.downloadShapefile = downloadShapefile; window.downloadGeoJSON = downloadGeoJSON; window.exportGeoJSON = exportGeoJSON; window.exportShapefile = exportShapefile; window.mergeAllLabels = mergeAllLabels; window.downloadFile = downloadFile; window.saveAnnotations = saveAnnotations; window.loadAnnotations = loadAnnotations; window.clearAll = clearAll; window.deleteSelectedShape = deleteSelectedShape; window.previewLabelClusterAOIs = previewLabelClusterAOIs; window.clearLabelClusterAOIs = clearLabelClusterAOIs; window.setAOI = setAOI; window.captureMap = captureMap; window.lockTrainingScale = lockTrainingScale; window.buildDataset = buildDataset; window.saveTrainedModel = saveTrainedModel; window.openFolderBrowser = openFolderBrowser; window.showDashboard = showDashboard; window.showProjects = showProjects; window.showModels = showModels; window.showPublicDatasets = showPublicDatasets; window.showUploadedDatasets = showUploadedDatasets; window.showPurchasedDatasets = showPurchasedDatasets; window.showDownload = showDownload; window.switchWorkflow = switchWorkflow; window.searchLocation = searchLocation; window.searchPredictLocation = searchPredictLocation; window.searchEvalLocation = searchEvalLocation; window.refreshPublicDatasets = refreshPublicDatasets; window.refreshAnnotationModalList = refreshAnnotationModalList; window.loadUploadedDatasets = loadUploadedDatasets; window.loadProjects = loadProjects; window.loadModels = loadModels; window.loadLabels = loadLabels; window.renderPredictResults = renderPredictResults; window.zoomToPrediction = zoomToPrediction; window.getCurrentModelType = getCurrentModelType; window.isMaskRCNNModel = isMaskRCNNModel; window.toggleAdvanced = toggleAdvanced; window.getAdvancedTrainingSettings = getAdvancedTrainingSettings; window.loadModelFromModalDropdown = loadModelFromModalDropdown; window.refreshEvaluateModelStatus = refreshEvaluateModelStatus; window.layerToPolygonRing = layerToPolygonRing; window.layerToPolygonFeature = layerToPolygonFeature; window.ringToPolygonGeometry = ringToPolygonGeometry; window.featureToPolygonRing = featureToPolygonRing; window.importDlpk = importDlpk; window.exportDlpk = exportDlpk; window.downloadModel = downloadModel; window.loadFineTuneModelChoices = loadFineTuneModelChoices; window.selectFineTuneExistingModel = selectFineTuneExistingModel; window.importFineTuneModel = importFineTuneModel; window.startTrainingOrFineTune = startTrainingOrFineTune; window.startFineTune = startFineTune; window.exportModelWithFormat = exportModelWithFormat; window.setPredictResolution = setPredictResolution; window.updatePredictResolutionBadge = updatePredictResolutionBadge; window.applySuggestedThreshold = applySuggestedThreshold; window.setPredictTileSize = setPredictTileSize; window.updatePredictTileSizeBadge = updatePredictTileSizeBadge; window.setPredictSource = setPredictSource; window.onPostProcessTypeChange = onPostProcessTypeChange; window.applyPostProcessing = applyPostProcessing; window.resetPostProcessing = resetPostProcessing;
+window.selectProject = selectProject; window.deleteProject = deleteProject; window.showCreateProject = showCreateProject; window.closeCreateProject = closeCreateProject; window.createProjectFromNewModal = createProjectFromNewModal; window.createNewLabel = createNewLabel; window.selectLabel = selectLabel; window.startTraining = startTraining; window.stopTraining = stopTraining; window.runOverfitTest = runOverfitTest; window.loadModel = loadModel; window.deleteModel = deleteModel; window.showLoadModelDialog = showLoadModelDialog; window.evaluateModel = evaluateModel; window.clearEvaluationMetrics = clearEvaluationMetrics; window.drawEvaluationPolygons = drawEvaluationPolygons; window.runPrediction = runPrediction; window.runBatchPredict = runBatchPredict; window.clearPrediction = clearPrediction; window.downloadShapefile = downloadShapefile; window.downloadGeoJSON = downloadGeoJSON; window.exportGeoJSON = exportGeoJSON; window.exportShapefile = exportShapefile; window.mergeAllLabels = mergeAllLabels; window.downloadFile = downloadFile; window.saveAnnotations = saveAnnotations; window.loadAnnotations = loadAnnotations; window.clearAll = clearAll; window.deleteSelectedShape = deleteSelectedShape; window.previewLabelClusterAOIs = previewLabelClusterAOIs; window.clearLabelClusterAOIs = clearLabelClusterAOIs; window.setAOI = setAOI; window.captureMap = captureMap; window.lockTrainingScale = lockTrainingScale; window.buildDataset = buildDataset; window.saveTrainedModel = saveTrainedModel; window.openFolderBrowser = openFolderBrowser; window.showDashboard = showDashboard; window.showProjects = showProjects; window.showModels = showModels; window.showPublicDatasets = showPublicDatasets; window.showUploadedDatasets = showUploadedDatasets; window.showPurchasedDatasets = showPurchasedDatasets; window.showDownload = showDownload; window.switchWorkflow = switchWorkflow; window.searchLocation = searchLocation; window.searchPredictLocation = searchPredictLocation; window.searchEvalLocation = searchEvalLocation; window.refreshPublicDatasets = refreshPublicDatasets; window.refreshAnnotationModalList = refreshAnnotationModalList; window.loadUploadedDatasets = loadUploadedDatasets; window.loadProjects = loadProjects; window.loadModels = loadModels; window.loadLabels = loadLabels; window.renderPredictResults = renderPredictResults; window.zoomToPrediction = zoomToPrediction; window.getCurrentModelType = getCurrentModelType; window.isMaskRCNNModel = isMaskRCNNModel; window.toggleAdvanced = toggleAdvanced; window.getAdvancedTrainingSettings = getAdvancedTrainingSettings; window.loadModelFromModalDropdown = loadModelFromModalDropdown; window.refreshEvaluateModelStatus = refreshEvaluateModelStatus; window.layerToPolygonRing = layerToPolygonRing; window.layerToPolygonFeature = layerToPolygonFeature; window.ringToPolygonGeometry = ringToPolygonGeometry; window.featureToPolygonRing = featureToPolygonRing; window.importDlpk = importDlpk; window.exportDlpk = exportDlpk; window.downloadModel = downloadModel; window.loadFineTuneModelChoices = loadFineTuneModelChoices; window.selectFineTuneExistingModel = selectFineTuneExistingModel; window.importFineTuneModel = importFineTuneModel; window.startTrainingOrFineTune = startTrainingOrFineTune; window.startFineTune = startFineTune; window.exportModelWithFormat = exportModelWithFormat; window.setPredictResolution = setPredictResolution; window.updatePredictResolutionBadge = updatePredictResolutionBadge; window.applySuggestedThreshold = applySuggestedThreshold; window.setPredictTileSize = setPredictTileSize; window.updatePredictTileSizeBadge = updatePredictTileSizeBadge; window.setPredictSource = setPredictSource; window.onPostProcessTypeChange = onPostProcessTypeChange; window.onRoadCenterlinesToggle = onRoadCenterlinesToggle; window.applyPostProcessing = applyPostProcessing; window.resetPostProcessing = resetPostProcessing;

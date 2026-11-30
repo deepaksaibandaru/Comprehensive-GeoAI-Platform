@@ -4403,6 +4403,300 @@ def _straighten_building_polygon(poly_wgs84, min_area_m2=2.0):
             rings.append(_to_deg(interior.coords))
     return {"type": "Polygon", "coordinates": rings}, float(s_m.area)
 
+def _trace_clean_centerlines_from_mask(mask: np.ndarray, dist: np.ndarray, min_length_px: float = 6.0):
+    """Extract spur-pruned 8-connected centerline pixel chains from a binary road mask."""
+    from skimage.morphology import skeletonize
+
+    skel = skeletonize(mask > 0)
+    if not np.any(skel):
+        return []
+
+    def _neighbor_count(img_bool: np.ndarray) -> np.ndarray:
+        p = np.pad(img_bool.astype(np.uint8), 1, mode="constant", constant_values=0)
+        h, w = img_bool.shape
+        cnt = np.zeros((h, w), dtype=np.uint8)
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dy == 0 and dx == 0:
+                    continue
+                cnt += p[1 + dy:1 + dy + h, 1 + dx:1 + dx + w]
+        return cnt * img_bool.astype(np.uint8)
+
+    def _trace_edges(img_bool: np.ndarray):
+        H_i, W_i = img_bool.shape
+        deg = _neighbor_count(img_bool)
+        nodes = set(zip(*np.where(img_bool & (deg != 2))))
+        visited_edges = set()
+        edges = []
+
+        def _nbrs(r, c):
+            out = []
+            for dr in (-1, 0, 1):
+                for dc in (-1, 0, 1):
+                    if dr == 0 and dc == 0:
+                        continue
+                    nr, nc = r + dr, c + dc
+                    if 0 <= nr < H_i and 0 <= nc < W_i and img_bool[nr, nc]:
+                        out.append((nr, nc))
+            return out
+
+        for sr, sc in sorted(nodes):
+            for nr, nc in _nbrs(sr, sc):
+                ek = tuple(sorted(((sr, sc), (nr, nc))))
+                if ek in visited_edges:
+                    continue
+                chain = [(sr, sc), (nr, nc)]
+                visited_edges.add(ek)
+                prev, cur = (sr, sc), (nr, nc)
+                while cur not in nodes:
+                    nxts = [p for p in _nbrs(*cur) if p != prev]
+                    if not nxts:
+                        break
+                    nxt = nxts[0]
+                    ek2 = tuple(sorted((cur, nxt)))
+                    if ek2 in visited_edges:
+                        break
+                    visited_edges.add(ek2)
+                    chain.append(nxt)
+                    prev, cur = cur, nxt
+                edges.append(chain)
+
+        # Closed cycles where every pixel has deg == 2
+        rem_pts = set(zip(*np.where(img_bool)))
+        for ch in edges:
+            for pt in ch:
+                rem_pts.discard(pt)
+        while rem_pts:
+            start = next(iter(rem_pts))
+            chain = [start]
+            rem_pts.discard(start)
+            prev, cur = None, start
+            while True:
+                nxts = [p for p in _nbrs(*cur) if p != prev and (p in rem_pts or (len(chain) > 2 and p == start))]
+                if not nxts:
+                    break
+                nxt = nxts[0]
+                chain.append(nxt)
+                if nxt == start:
+                    break
+                rem_pts.discard(nxt)
+                prev, cur = cur, nxt
+            if len(chain) >= 3:
+                edges.append(chain)
+        return deg, edges
+
+    def _chain_len(ch):
+        return sum(math.hypot(ch[i + 1][0] - ch[i][0], ch[i + 1][1] - ch[i][1]) for i in range(len(ch) - 1))
+
+    # Iteratively prune short boundary spurs attached to junctions (keep real branches & standalone streets)
+    work = skel.copy()
+    for _ in range(4):
+        deg, edges = _trace_edges(work)
+        removed_any = False
+        for ch in edges:
+            if len(ch) < 2:
+                continue
+            d0, d1 = int(deg[ch[0]]), int(deg[ch[-1]])
+            has_end = (d0 == 1) or (d1 == 1)
+            has_junc = (d0 >= 3) or (d1 >= 3)
+            if not (has_end and has_junc):
+                continue
+            jpt = ch[0] if d0 >= 3 else ch[-1]
+            spur_thresh = max(float(min_length_px), float(dist[jpt]) * 1.45 + 3.0)
+            if _chain_len(ch) < spur_thresh:
+                for pt in ch[1:-1]:
+                    work[pt] = False
+                ep = ch[0] if d0 == 1 else ch[-1]
+                work[ep] = False
+                removed_any = True
+        if not removed_any:
+            break
+
+    _, final_edges = _trace_edges(work)
+    return [ch for ch in final_edges if _chain_len(ch) >= max(4.0, min_length_px * 0.6)]
+
+
+def _extract_road_centerlines(features):
+    """Extract simplified straight centerlines along the middle of predicted road polygons."""
+    from shapely.geometry import LineString, MultiLineString, shape as to_shape, mapping as to_mapping
+    from shapely.ops import linemerge, transform as shapely_transform
+
+    geoms_info = []
+    all_shapes = []
+    for feat in (features or []):
+        geom = (feat or {}).get("geometry")
+        if not geom or geom.get("type") not in ("Polygon", "MultiPolygon"):
+            continue
+        try:
+            shp = to_shape(geom)
+            if not shp.is_valid:
+                shp = shp.buffer(0)
+            if shp.is_empty:
+                continue
+            props = (feat or {}).get("properties") or {}
+            conf = float(props.get("confidence", 0.5) or 0.5)
+            model_iou = float(props.get("model_iou", 0.0) or 0.0)
+            geoms_info.append((shp, conf, model_iou))
+            all_shapes.append(shp)
+        except Exception:
+            continue
+
+    if not all_shapes:
+        return []
+
+    union_bounds = unary_union(all_shapes).bounds  # (minx, miny, maxx, maxy)
+    cx0 = (union_bounds[0] + union_bounds[2]) * 0.5
+    cy0 = (union_bounds[1] + union_bounds[3]) * 0.5
+    kx = 111320.0 * max(0.1, math.cos(math.radians(cy0)))
+    ky = 110540.0
+    to_m = lambda x, y, z=None: ((x - cx0) * kx, (y - cy0) * ky)
+    to_deg = lambda xm, ym, z=None: (cx0 + xm / kx, cy0 + ym / ky)
+
+    polys_m = []
+    for shp, conf, model_iou in geoms_info:
+        sm = shapely_transform(to_m, shp)
+        if not sm.is_empty:
+            polys_m.append((sm, conf, model_iou))
+
+    minx = min(s.bounds[0] for s, _, _ in polys_m)
+    miny = min(s.bounds[1] for s, _, _ in polys_m)
+    maxx = max(s.bounds[2] for s, _, _ in polys_m)
+    maxy = max(s.bounds[3] for s, _, _ in polys_m)
+    span_m = max(maxx - minx, maxy - miny, 1.0)
+    px_m = max(0.5, span_m / 2020.0)
+    pad = 10
+    W_grid = max(32, int(math.ceil((maxx - minx) / px_m)) + pad * 2)
+    H_grid = max(32, int(math.ceil((maxy - miny) / px_m)) + pad * 2)
+
+    mask = np.zeros((H_grid, W_grid), dtype=np.uint8)
+
+    def _ring_to_px(coords):
+        return np.array(
+            [[int(round((xm - minx) / px_m)) + pad, int(round((maxy - ym) / px_m)) + pad] for xm, ym in coords],
+            dtype=np.int32,
+        )
+
+    for sm, _, _ in polys_m:
+        sub_polys = [sm] if sm.geom_type == "Polygon" else list(getattr(sm, "geoms", []))
+        for p in sub_polys:
+            if p.geom_type != "Polygon" or p.is_empty:
+                continue
+            ext = _ring_to_px(p.exterior.coords)
+            if len(ext) >= 3:
+                cv2.fillPoly(mask, [ext], 255)
+            for hole in p.interiors:
+                h_pts = _ring_to_px(hole.coords)
+                if len(h_pts) >= 3:
+                    cv2.fillPoly(mask, [h_pts], 0)
+
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    mask_clean = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=1)
+    dist = cv2.distanceTransform(mask_clean, cv2.DIST_L2, 5)
+    chains = _trace_clean_centerlines_from_mask(mask_clean, dist, min_length_px=max(6.0, 5.0 / px_m))
+    if not chains:
+        return []
+
+    raw_lines_m = []
+    for ch in chains:
+        pts_m = [(minx + (c - pad) * px_m, maxy - (r - pad) * px_m) for r, c in ch]
+        if len(pts_m) >= 2:
+            raw_lines_m.append(LineString(pts_m))
+
+    merged = linemerge(raw_lines_m) if len(raw_lines_m) > 1 else raw_lines_m[0]
+    line_parts = [merged] if merged.geom_type == "LineString" else list(getattr(merged, "geoms", []))
+
+    tol_m = max(1.6, px_m * 2.4)
+    fallback_conf = float(np.mean([c for _, c, _ in polys_m])) if polys_m else 0.5
+    fallback_iou = float(max((mi for _, _, mi in polys_m), default=0.0))
+
+    out_features = []
+    for part in line_parts:
+        if part.geom_type != "LineString" or part.is_empty:
+            continue
+        simp = part.simplify(tol_m, preserve_topology=False)
+        if simp.is_empty or simp.length < 5.0:
+            continue
+        best_conf = fallback_conf
+        best_iou = fallback_iou
+        mid = simp.interpolate(0.5, normalized=True)
+        for sm, conf, mi in polys_m:
+            if sm.intersects(mid) or sm.intersects(simp):
+                best_conf = conf
+                best_iou = mi
+                break
+        line_deg = shapely_transform(to_deg, simp)
+        coords_out = [[round(float(x), 7), round(float(y), 7)] for x, y in line_deg.coords]
+        if len(coords_out) < 2:
+            continue
+        out_features.append({
+            "type": "Feature",
+            "geometry": {"type": "LineString", "coordinates": coords_out},
+            "properties": {
+                "instance_id": len(out_features) + 1,
+                "class_name": "road",
+                "label": "road",
+                "centerline": True,
+                "confidence": round(float(best_conf), 4),
+                "model_iou": round(float(best_iou), 4),
+                "length_m": round(float(simp.length), 1),
+            },
+        })
+    return out_features
+
+
+@app.post("/api/postprocess/road-centerlines", dependencies=[Depends(require_api_key)])
+async def api_postprocess_road_centerlines(data: Dict):
+    """Extract clean straightened centerlines down the middle of predicted road polygons."""
+    try:
+        geojson = data.get("geojson") or {}
+        features = geojson.get("features") if isinstance(geojson, dict) else None
+        if not features:
+            return JSONResponse({"success": False, "error": "No road prediction features provided. Run PREDICT first."}, status_code=400)
+
+        centerlines = _extract_road_centerlines(features)
+        out_gj = {"type": "FeatureCollection", "features": centerlines}
+
+        shp_url = None
+        if centerlines:
+            try:
+                from shapely.geometry import LineString as ShapelyLineString
+                shp_out_dir = os.path.join("labels", "road", "evaluation", "shp")
+                os.makedirs(shp_out_dir, exist_ok=True)
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                shp_base = f"road_centerlines_{stamp}"
+                shp_file = os.path.join(shp_out_dir, f"{shp_base}.shp")
+                shp_zip = os.path.join(shp_out_dir, f"{shp_base}.zip")
+                geoms, records = [], []
+                for feat in centerlines:
+                    coords = (feat.get("geometry") or {}).get("coordinates") or []
+                    if len(coords) >= 2:
+                        geoms.append(ShapelyLineString(coords))
+                        records.append(dict(feat.get("properties") or {}))
+                if geoms:
+                    gdf = gpd.GeoDataFrame(records, geometry=geoms, crs="EPSG:4326")
+                    gdf.to_file(shp_file)
+                    with zipfile.ZipFile(shp_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+                        for ext in (".shp", ".shx", ".dbf", ".prj", ".cpg"):
+                            fn = os.path.join(shp_out_dir, f"{shp_base}{ext}")
+                            if os.path.exists(fn):
+                                zf.write(fn, os.path.basename(fn))
+                    shp_url = f"/labels/road/evaluation/shp/{shp_base}.zip"
+            except Exception as shp_err:
+                print(f"[centerlines] Shapefile export warning: {shp_err}")
+
+        total_length_m = round(sum(float(f["properties"].get("length_m", 0.0)) for f in centerlines), 1)
+        return JSONResponse({
+            "success": True,
+            "geojson": out_gj,
+            "num_lines": len(centerlines),
+            "total_length_m": total_length_m,
+            "shp_url": shp_url,
+        })
+    except Exception as e:
+        traceback.print_exc()
+        return JSONResponse({"success": False, "error": str(e)}, status_code=500)
+
+
 @app.post("/api/postprocess", dependencies=[Depends(require_api_key)])
 async def api_postprocess(data: Dict):
     """Apply simple geometry post-processing (e.g. edge straightening for Buildings) to existing prediction GeoJSON."""

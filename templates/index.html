@@ -653,6 +653,13 @@
                                 <button type="button" class="btn btn-sm btn-secondary" id="btnClearPredictAoi" onclick="clearPredictAoi()" style="display:none;margin-top:6px;font-size:11px;padding:4px 8px;border-radius:4px;background:#334155;border:1px solid #475569;color:#e2e8f0;cursor:pointer;" title="Clear AOI and reset to map view">
                                     <i class="fas fa-times"></i> Clear AOI
                                 </button>
+                                <div id="roadCenterlinesRow" style="display:none;margin-top:8px;padding:6px 8px;background:#0a0e17;border:1px solid #1e293b;border-radius:4px;align-items:center;justify-content:space-between;">
+                                    <label for="showRoadCenterlines" style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:11px;color:#e2e8f0;margin:0;font-weight:600;">
+                                        <input type="checkbox" id="showRoadCenterlines" onchange="onRoadCenterlinesToggle()" style="accent-color:#38bdf8;cursor:pointer;">
+                                        <span>Centerlines</span>
+                                    </label>
+                                    <span style="font-size:10px;color:#64748b;">Straight road axes</span>
+                                </div>
                                 <div id="predictAoiCard" style="display:none;margin-top:8px;background:#0a0e17;border:1px solid #0284c7;border-radius:4px;padding:6px 8px;font-size:10px;">
                                     <div style="display:flex;justify-content:space-between;align-items:center;">
                                         <span id="predictAoiName" style="color:#38bdf8;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:170px;"></span>
@@ -880,7 +887,7 @@
         </div>
     </div>
 
-    <script src="/static/app.js?v=geoai-road-coverage-pct-20261130-v13"></script>
+    <script src="/static/app.js?v=geoai-road-centerlines-20261130-v14"></script>
     <script>
     // Direct global definition for shapefile upload & AOI management (bypasses browser caching)
     window.handlePredictShpUpload = function(event) {
