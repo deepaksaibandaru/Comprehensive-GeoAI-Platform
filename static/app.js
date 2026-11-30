@@ -1788,7 +1788,7 @@ function loadModel(path) {
     const ps = document.getElementById('predictStatus'); if (ps) { ps.textContent = '⏳ Loading model...'; ps.style.color = '#fbbf24'; }
     fetch('/api/models/load', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ model_path: cleanPath, label: currentLabel || 'default' }) })
     .then(r => r.json()).then(d => {
-        if (!d.success) { const msg = d.error || 'Load failed'; if (es) { es.textContent = '❌ ' + msg; es.style.color = '#f87171'; } if (ps) { ps.textContent = '❌ ' + msg; ps.style.color = '#f87171'; } if (modalBtn) { modalBtn.innerHTML = originalBtnText; modalBtn.disabled = false; } return; }
+        if (!d.success) { const msg = d.error || 'Load failed'; console.error('Model load error:', msg); addLog('error', 'Load failed: ' + msg); if (es) { es.textContent = '❌ ' + msg; es.style.color = '#f87171'; } if (ps) { ps.textContent = '❌ ' + msg; ps.style.color = '#f87171'; } if (modalBtn) { modalBtn.innerHTML = originalBtnText; modalBtn.disabled = false; } return; }
         loadedModelPath = normalizeModelPath(d.model_path || cleanPath); trainingStats.isModelLoaded = true; trainingStats.bestIou = Number(d.best_iou || 0);
         if (d.class_names && d.class_names.length) {
             classNames = d.class_names;
