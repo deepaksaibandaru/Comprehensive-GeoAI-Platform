@@ -457,6 +457,7 @@
                                     <label style="min-width:70px;">Model:</label>
                                     <select id="modelTypeSelect" onchange="updateModelHint()">
                                         <option value="unet" selected>U-Net (semantic)</option>
+                                        <option value="sam_road">SAM-Road (ViT semantic)</option>
                                         <option value="classic_cnn">Classic CNN</option>
                                         <option value="rcnn">R-CNN</option>
                                         <option value="fast_rcnn">Fast R-CNN</option>
@@ -467,7 +468,7 @@
                                 <div class="model-hint" id="modelHint"><i class="fas fa-info-circle" style="color:#4ecdc4;"></i> U-Net runs standalone. Pick a backbone below only if you want auxiliary features at the bottleneck.</div>
                                 <div class="config-row" id="backboneRow">
                                     <label style="min-width:70px;">Backbone:</label>
-                                    <select id="backboneSelect"><option value="unet" selected>None (standalone)</option><option value="resnet18">ResNet-18</option><option value="resnet34">ResNet-34</option><option value="resnet50">ResNet-50</option><option value="resnet101">ResNet-101</option><option value="mobilenet_v2">MobileNet-V2</option><option value="efficientnet_b0">EfficientNet-B0</option></select>
+                                    <select id="backboneSelect"><option value="unet" selected>None (standalone)</option><option value="vit_b">ViT-B (SAM-Road)</option><option value="resnet18">ResNet-18</option><option value="resnet34">ResNet-34</option><option value="resnet50">ResNet-50</option><option value="resnet101">ResNet-101</option><option value="mobilenet_v2">MobileNet-V2</option><option value="efficientnet_b0">EfficientNet-B0</option></select>
                                 </div>
                                 <div class="config-row">
                                     <label style="min-width:70px;">Mode:</label>
@@ -879,7 +880,7 @@
         </div>
     </div>
 
-    <script src="/static/app.js?v=geoai-label-fix-20261130-v11"></script>
+    <script src="/static/app.js?v=geoai-samroad-finetune-20261130-v12"></script>
     <script>
     // Direct global definition for shapefile upload & AOI management (bypasses browser caching)
     window.handlePredictShpUpload = function(event) {

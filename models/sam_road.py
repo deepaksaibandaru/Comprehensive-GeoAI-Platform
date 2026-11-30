@@ -235,7 +235,15 @@ class ImageEncoderViT(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.patch_embed(x)
         if self.pos_embed is not None:
-            x = x + self.pos_embed
+            pos = self.pos_embed
+            if pos.shape[1] != x.shape[1] or pos.shape[2] != x.shape[2]:
+                pos = F.interpolate(
+                    pos.permute(0, 3, 1, 2),
+                    size=(x.shape[1], x.shape[2]),
+                    mode="bicubic",
+                    align_corners=False,
+                ).permute(0, 2, 3, 1)
+            x = x + pos
         for blk in self.blocks:
             x = blk(x)
         return self.neck(x.permute(0, 3, 1, 2))
@@ -243,6 +251,9 @@ class ImageEncoderViT(nn.Module):
 
 class SAMRoadPredictor(nn.Module):
     """SAM ViT encoder + deconvolution map decoder for road mask prediction."""
+
+    geoai_model_type = "sam_road"
+    geoai_architecture = "SAMRoad"
 
     _SAM_CONFIGS = {
         768: (12, 12, (2, 5, 8, 11)),
@@ -291,6 +302,15 @@ class SAMRoadPredictor(nn.Module):
         subset = {k: v for k, v in state_dict.items() if k.startswith(("image_encoder.", "map_decoder."))}
         model.load_state_dict(subset, strict=True)
         return model
+
+    def get_config(self) -> dict:
+        return {
+            "model_type": "sam_road",
+            "architecture": "SAMRoad",
+            "backbone": "vit_b",
+            "tile_size": self.image_size,
+            "target_size": self.image_size,
+        }
 
     def forward(self, x_01: torch.Tensor) -> torch.Tensor:
         # Expect [B, 3, H, W] in [0, 1] from ToTensor(); SAMRoad normalizes 0..255 pixels

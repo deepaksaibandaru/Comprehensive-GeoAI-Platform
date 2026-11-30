@@ -731,15 +731,16 @@ def load_checkpoint(model_path, device, requested_num_classes=None):
     if "map_decoder.0.weight" in state_dict and "image_encoder.patch_embed.proj.weight" in state_dict:
         from models.sam_road import SAMRoadPredictor
         model = SAMRoadPredictor.from_state_dict(state_dict)
+        saved_tile = int(meta.get("tile_size") or meta.get("target_size") or model.image_size)
         meta.update({
             "model_type": "sam_road",
             "architecture": "SAMRoad",
             "backbone": "vit_b",
             "mode": "binary",
             "num_classes": 2,
-            "class_names": ["background", "road"],
-            "tile_size": model.image_size,
-            "target_size": model.image_size,
+            "class_names": meta.get("class_names") or ["background", "road"],
+            "tile_size": saved_tile,
+            "target_size": saved_tile,
         })
         model.to(device)
         model.eval()
@@ -1907,11 +1908,14 @@ async def train_model(request: Request):
             
             # 2. Strict Enforcement
             if source_type != model_type: 
-                raise ValueError(f"You selected a {model_type} model to fine-tune, but the .dlpk is a {source_type}. Please select {source_type} in Step 5.")
+                raise ValueError(f"You selected a {model_type} model to fine-tune, but the checkpoint is a {source_type}. Please select {source_type} in Step 5.")
             if source_mode != mode: 
-                raise ValueError(f"You selected {mode} mode, but the .dlpk is {source_mode}.")
-            if source_tile != int(tile_size): 
-                raise ValueError(f"The .dlpk expects {source_tile}x{source_tile} tiles, but your dataset is {tile_size}x{tile_size}. Rebuild the dataset with tile size {source_tile}.")
+                raise ValueError(f"You selected {mode} mode, but the checkpoint is {source_mode}.")
+            if source_type == "sam_road":
+                if int(tile_size) < 64 or (int(tile_size) % 16) != 0:
+                    raise ValueError(f"SAM-Road requires a tile size divisible by 16 (e.g. 256 or 512), got {tile_size}.")
+            elif source_tile != int(tile_size): 
+                raise ValueError(f"The checkpoint expects {source_tile}x{source_tile} tiles, but your dataset is {tile_size}x{tile_size}. Rebuild the dataset with tile size {source_tile}.")
             
             dataset_classes = len(class_names)
             dlpk_classes = int(fine_tune_source_meta.get("num_classes", 2))
@@ -2199,8 +2203,9 @@ async def actual_training_loop(epochs, batch_size, learning_rate, label_path, sa
                 except Exception: pass
             if selection_iou > best_iou:
                 best_iou, best_epoch, training_state.best_map, best_model_path = selection_iou, epoch + 1, selection_iou, run_checkpoint_path
-                config = get_model_config(model); config.update({"model_type": "unet" if "unet" in type(model).__name__.lower() else normalize_model_type(getattr(model, "geoai_model_type", "unet")), "tile_size": tile_size, "target_size": tile_size})
-                torch.save({"model_state_dict": model.state_dict(), "optimizer_state_dict": optimizer.state_dict(), "scheduler_state_dict": (scheduler.state_dict() if scheduler is not None else None), "epoch": epoch + 1, "best_iou": best_iou, "best_global_iou": best_iou, "current_region_iou": float(iou), "regional_validation": regional_metrics, "source_baseline_regional_validation": source_baseline_regional, "source_baseline_global_iou": source_baseline_global_iou, "global_validation_metric": "micro_iou_from_pooled_tp_fp_fn", "best_epoch": best_epoch, "num_classes": num_classes, "class_names": class_names, "backbone": backbone, "model_name": model_name, "mode": mode, "tile_size": tile_size, "target_size": tile_size, "fuse_at": "bottleneck", "support_weight": 0.3, "model_type": "unet", "architecture": type(model).__name__, "model_config": config, "base_channels": getattr(model, "base_channels", None), "num_levels": getattr(model, "num_levels", None), "checkpoint_version": 2, "fine_tuned_from": os.path.abspath(fine_tune_source_path) if fine_tune_source_path else None, "fine_tuned_from_epoch": int(fine_tune_source_epoch) if fine_tune_source_epoch is not None else None}, best_model_path)
+                resolved_model_type = "unet" if "unet" in type(model).__name__.lower() else normalize_model_type(getattr(model, "geoai_model_type", "unet"))
+                config = get_model_config(model); config.update({"model_type": resolved_model_type, "tile_size": tile_size, "target_size": tile_size})
+                torch.save({"model_state_dict": model.state_dict(), "optimizer_state_dict": optimizer.state_dict(), "scheduler_state_dict": (scheduler.state_dict() if scheduler is not None else None), "epoch": epoch + 1, "best_iou": best_iou, "best_global_iou": best_iou, "current_region_iou": float(iou), "regional_validation": regional_metrics, "source_baseline_regional_validation": source_baseline_regional, "source_baseline_global_iou": source_baseline_global_iou, "global_validation_metric": "micro_iou_from_pooled_tp_fp_fn", "best_epoch": best_epoch, "num_classes": num_classes, "class_names": class_names, "backbone": backbone, "model_name": model_name, "mode": mode, "tile_size": tile_size, "target_size": tile_size, "fuse_at": "bottleneck", "support_weight": 0.3, "model_type": resolved_model_type, "architecture": getattr(model, "geoai_architecture", type(model).__name__), "model_config": config, "base_channels": getattr(model, "base_channels", None), "num_levels": getattr(model, "num_levels", None), "checkpoint_version": 2, "fine_tuned_from": os.path.abspath(fine_tune_source_path) if fine_tune_source_path else None, "fine_tuned_from_epoch": int(fine_tune_source_epoch) if fine_tune_source_epoch is not None else None}, best_model_path)
             if early_stop > 0 and (epoch + 1 - best_epoch) >= early_stop: break
         training_state.training_completed, training_state.status, training_state.progress_percent, training_state.model_path, training_state.is_training = True, "Completed", 100.0, best_model_path, False
         if training_state.current_project_id: update_project(training_state.current_project_id, {"has_model": True, "model_path": best_model_path, "evaluation_score": best_iou, "chips_count": len(train_dataset)})
@@ -2731,6 +2736,29 @@ def _model_dedup_key(model_name, filename=""):
     raw = str(model_name or os.path.splitext(str(filename or ""))[0]).strip()
     return re.sub(r'_\d{8}_\d{6}$', '', raw).lower()
 
+def _emd_to_model_meta(emd_data, filename):
+    b_info = emd_data.get("BraeinAI", {}) if isinstance(emd_data.get("BraeinAI"), dict) else {}
+    params = emd_data.get("ModelParameters", {}) if isinstance(emd_data.get("ModelParameters"), dict) else {}
+    is_sam_roads = str(emd_data.get("Framework") or "").lower() == "samroads" or str(emd_data.get("ModelConfiguration") or "").lower() == "sam_roads_inference"
+    default_type = "sam_road" if is_sam_roads else "mask_rcnn"
+    default_arch = "SAMRoad" if is_sam_roads else emd_data.get("ModelConfiguration", "MaskRCNN")
+    default_backbone = "vit_b" if is_sam_roads else params.get("backbone", "resnet50")
+    default_tile = 512 if is_sam_roads else 256
+    return {
+        "model_name": b_info.get("ModelName") or os.path.splitext(filename)[0],
+        "model_type": b_info.get("ModelTypeBraein", default_type),
+        "architecture": b_info.get("Architecture", default_arch),
+        "backbone": b_info.get("Backbone", default_backbone),
+        "mode": b_info.get("Mode", params.get("mode", "binary")),
+        "epoch": b_info.get("Epoch", 0),
+        "best_iou": float(b_info.get("BestIoU", 0.0) or 0.0),
+        "tile_size": int(emd_data.get("ImageHeight", default_tile)),
+        "class_names": _class_names_from_emd(emd_data),
+        "is_dlpk": True,
+        "extra_info": b_info,
+    }
+
+
 def _discover_model_records(include_shadowed: bool = False):
     candidates = {}
     source_priority = {"saved": 0, "project": 1, "imported": 2, "dlpk": 3}
@@ -2843,21 +2871,7 @@ def _discover_model_records(include_shadowed: bool = False):
         if fp.lower().endswith(".dlpk"):
             emd_data = _read_dlpk_metadata(fp)
             if emd_data:
-                b_info = emd_data.get("BraeinAI", {}) if isinstance(emd_data.get("BraeinAI"), dict) else {}
-                params = emd_data.get("ModelParameters", {}) if isinstance(emd_data.get("ModelParameters"), dict) else {}
-                ckpt = {
-                    "model_name": b_info.get("ModelName") or os.path.splitext(filename)[0],
-                    "model_type": b_info.get("ModelTypeBraein", "mask_rcnn"),
-                    "architecture": b_info.get("Architecture", emd_data.get("ModelConfiguration", "MaskRCNN")),
-                    "backbone": b_info.get("Backbone", params.get("backbone", "resnet50")),
-                    "mode": b_info.get("Mode", params.get("mode", "binary")),
-                    "epoch": b_info.get("Epoch", 0),
-                    "best_iou": float(b_info.get("BestIoU", 0.0) or 0.0),
-                    "tile_size": int(emd_data.get("ImageHeight", 256)),
-                    "class_names": _class_names_from_emd(emd_data),
-                    "is_dlpk": True,
-                    "extra_info": b_info,
-                }
+                ckpt = _emd_to_model_meta(emd_data, filename)
             else:
                 if source == "dlpk":
                     continue
@@ -2865,21 +2879,7 @@ def _discover_model_records(include_shadowed: bool = False):
         elif source == "dlpk" or _read_adjacent_emd_metadata(fp):
             emd_data = _read_adjacent_emd_metadata(fp)
             if emd_data:
-                b_info = emd_data.get("BraeinAI", {}) if isinstance(emd_data.get("BraeinAI"), dict) else {}
-                params = emd_data.get("ModelParameters", {}) if isinstance(emd_data.get("ModelParameters"), dict) else {}
-                ckpt = {
-                    "model_name": b_info.get("ModelName") or os.path.splitext(filename)[0],
-                    "model_type": b_info.get("ModelTypeBraein", "mask_rcnn"),
-                    "architecture": b_info.get("Architecture", emd_data.get("ModelConfiguration", "MaskRCNN")),
-                    "backbone": b_info.get("Backbone", params.get("backbone", "resnet50")),
-                    "mode": b_info.get("Mode", params.get("mode", "binary")),
-                    "epoch": b_info.get("Epoch", 0),
-                    "best_iou": float(b_info.get("BestIoU", 0.0) or 0.0),
-                    "tile_size": int(emd_data.get("ImageHeight", 256)),
-                    "class_names": _class_names_from_emd(emd_data),
-                    "is_dlpk": True,
-                    "extra_info": b_info,
-                }
+                ckpt = _emd_to_model_meta(emd_data, filename)
             else:
                 if source == "dlpk":
                     continue
@@ -4095,7 +4095,7 @@ async def predict_compat(data: Dict):
                 raw_count += 1
         else:
             if model_type == "sam_road":
-                tile_size = int(getattr(model, "image_size", 512))
+                tile_size = int(meta.get("tile_size") or meta.get("target_size") or getattr(model, "image_size", 512))
             stride, prob_sum, prob_weight = max(1, int(tile_size * 0.8)), np.zeros((H, W), dtype=np.float32), np.zeros((H, W), dtype=np.float32)
             ys, xs = list(range(0, max(H - tile_size, 0) + 1, stride)) or [0], list(range(0, max(W - tile_size, 0) + 1, stride)) or [0]
             if ys[-1] != max(H - tile_size, 0): ys.append(max(H - tile_size, 0))

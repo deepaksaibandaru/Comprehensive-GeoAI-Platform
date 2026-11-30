@@ -636,13 +636,15 @@ function selectFineTuneExistingModel(path) {
         
         // Force the UI to reflect that these are locked
         if (modelType) modelType.disabled = true;
+        if (backbone) backbone.disabled = true;
         if (mode) mode.disabled = true;
         
         if (typeof updateModelHint === 'function') updateModelHint();
     } else {
         // Re-enable if they clear the selection
-        const modelType = document.getElementById('modelTypeSelect'), mode = document.getElementById('modeSelect');
+        const modelType = document.getElementById('modelTypeSelect'), backbone = document.getElementById('backboneSelect'), mode = document.getElementById('modeSelect');
         if (modelType) modelType.disabled = false;
+        if (backbone) backbone.disabled = false;
         if (mode) mode.disabled = false;
     }
 }

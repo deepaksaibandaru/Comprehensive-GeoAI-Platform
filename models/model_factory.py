@@ -35,6 +35,7 @@ from .unet import (
 
 SEGMENTATION_MODELS = {
     "unet",
+    "sam_road",
 }
 
 CLASSIFICATION_MODELS = {
@@ -75,6 +76,7 @@ SUPPORTED_BACKBONES = {
     "efficientnet_b0",
     "vgg",
     "vgg16",
+    "vit_b",
 }
 
 
@@ -88,6 +90,10 @@ def normalize_model_type(model_type):
     aliases = {
         "u-net": "unet",
         "u_net": "unet",
+        "sam-road": "sam_road",
+        "samroad": "sam_road",
+        "sam_roads": "sam_road",
+        "samroads": "sam_road",
         "cnn": "classic_cnn",
         "classic": "classic_cnn",
         "r-cnn": "rcnn",
@@ -695,6 +701,16 @@ def build_any_model(
         f"base_channels={base_channels if base_channels is not None else 'default'} "
         f"num_levels={num_levels if num_levels is not None else 'default'}"
     )
+
+    # ========================================================
+    # SAM-ROAD (Fine-tune only from pretrained checkpoint)
+    # ========================================================
+
+    if model_type == "sam_road":
+        raise ValueError(
+            "SAM-Road requires a pretrained RoadExtraction / SAMRoad checkpoint. "
+            "Switch to the FINE TUNE tab and select RoadExtraction_Global.dlpk in Step 5."
+        )
 
     # ========================================================
     # U-NET
