@@ -1665,7 +1665,7 @@ function loadModels(forceRefresh = false) {
                                     <button class="btn btn-success" onclick="exportModelWithFormat(${idx})" style="padding: 0 8px;"><i class="fas fa-download"></i> Export</button>
                                 ` : ''}
                                 
-                                <button class="btn btn-danger" onclick="deleteModel('${p.replace(/'/g, "\\'")}')" style="padding: 0 8px;"><i class="fas fa-trash"></i></button>
+                                <button class="btn btn-danger" onclick="deleteModel(${idx})" style="padding: 0 8px;"><i class="fas fa-trash"></i></button>
                             </div>
                         </div>`;
                 });
@@ -1962,9 +1962,12 @@ function importDlpk(input) {
 }
 
 function downloadModel(path) { if (!path) return; const name = String(path).split(/[\\/]/).pop(); fetch('/api/models/download?path=' + encodeURIComponent(path)).then(async r => { if (!r.ok) { alert('Download failed'); return null; } return r.blob(); }).then(blob => { if (!blob) return; const url = URL.createObjectURL(blob), a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 10000); }); }
-function deleteModel(path) {
-    if (!path || !confirm('Delete model?')) return;
-    const normPath = normalizeModelPath(path);
+function deleteModel(pathOrIdx, modelName) {
+    const modelObj = (typeof pathOrIdx === 'number') ? availableModels[pathOrIdx] : null;
+    const rawPath = modelObj ? modelObj.filepath : pathOrIdx;
+    const resolvedName = modelObj ? modelObj.model_name : (modelName || null);
+    if (!rawPath || !confirm('Delete model?')) return;
+    const normPath = normalizeModelPath(rawPath);
     const list = document.getElementById('yourModelsList');
     if (document.activeElement && list && list.contains(document.activeElement)) {
         try { document.activeElement.blur(); } catch(e) {}
@@ -1972,7 +1975,7 @@ function deleteModel(path) {
     fetch('/api/models/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ path: normPath })
+        body: JSON.stringify({ path: normPath, model_name: resolvedName, remove_duplicates: true })
     })
     .then(async r => {
         const d = await r.json().catch(() => ({}));
@@ -1983,13 +1986,14 @@ function deleteModel(path) {
         }
         return d;
     })
-    .then(() => {
+    .then(d => {
         if (normalizeModelPath(loadedModelPath) === normPath) {
             loadedModelPath = null;
             trainingStats.isModelLoaded = false;
         }
         if (list) list.dataset.signature = '';
-        addLog('success', `Deleted model: ${normPath.split('/').pop()}`);
+        const extra = (d.count && d.count > 1) ? ` (removed ${d.count} matching files)` : '';
+        addLog('success', `Deleted model: ${(resolvedName || normPath.split('/').pop())}${extra}`);
         loadModels(true);
     })
     .catch(e => {

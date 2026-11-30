@@ -2615,259 +2615,259 @@ async def api_delete_uploaded_dataset(sid: str):
 async def list_models_all():
     return await list_models()
 
+def _model_dedup_key(model_name, filename=""):
+    raw = str(model_name or os.path.splitext(str(filename or ""))[0]).strip()
+    return re.sub(r'_\d{8}_\d{6}$', '', raw).lower()
+
+def _discover_model_records(include_shadowed: bool = False):
+    candidates = {}
+    source_priority = {"saved": 0, "project": 1, "imported": 2, "dlpk": 3}
+
+    def add_candidate(fp, source):
+        if not fp:
+            return
+        fp_norm = fp.lower().replace("\\", "/")
+        # Ignore TorchScript, intermediate extraction artifacts, backups, and partial chunks
+        if any(ign in fp_norm for ign in (
+            ".torchscript",
+            "_from_dlpk",
+            ".bak",
+            ".part",
+            "/torchmetrics/",
+            "/segment-anything/",
+            "/segment_anything/",
+            "/site-packages/",
+            "/__pycache__/",
+            "/.git/"
+        )):
+            return
+        try:
+            if not os.path.isfile(fp):
+                return
+            if not fp.lower().endswith((".pth", ".pt", ".ckpt", ".dlpk")):
+                return
+            canonical = os.path.normcase(os.path.realpath(os.path.abspath(fp)))
+        except (OSError, TypeError, ValueError):
+            return
+
+        current = candidates.get(canonical)
+        candidate = {
+            "path": os.path.abspath(fp),
+            "source": source,
+            "priority": source_priority.get(source, 99),
+        }
+        if current is None or candidate["priority"] < current["priority"]:
+            candidates[canonical] = candidate
+
+    # 1. User-saved models (.dlpk packages and curated checkpoints).
+    standard_saved = os.path.join("models", "saved")
+    known_dlpk_stems = set()
+    if os.path.isdir(standard_saved):
+        for filename in sorted(os.listdir(standard_saved), key=str.casefold):
+            if filename.lower().endswith(".dlpk"):
+                stem = os.path.splitext(filename)[0].lower()
+                known_dlpk_stems.add(stem)
+                add_candidate(os.path.join(standard_saved, filename), "saved")
+        for filename in sorted(os.listdir(standard_saved), key=str.casefold):
+            if filename.lower().endswith((".pth", ".pt", ".ckpt")):
+                stem = os.path.splitext(filename)[0].lower()
+                if not include_shadowed and (stem in known_dlpk_stems or stem.endswith("_1class")):
+                    continue
+                add_candidate(os.path.join(standard_saved, filename), "saved")
+
+    # 2. Imported native checkpoints.
+    imported_dir = os.path.join("models", "imported")
+    if os.path.isdir(imported_dir):
+        for filename in sorted(os.listdir(imported_dir), key=str.casefold):
+            add_candidate(os.path.join(imported_dir, filename), "imported")
+
+    # 3. Project checkpoints: active model weights from label training.
+    labels_root = "labels"
+    if os.path.isdir(labels_root):
+        for label_name in sorted(os.listdir(labels_root), key=str.casefold):
+            model_dir = os.path.join(labels_root, label_name, "models")
+            if not os.path.isdir(model_dir):
+                continue
+            for filename in sorted(os.listdir(model_dir), key=str.casefold):
+                add_candidate(os.path.join(model_dir, filename), "project")
+
+    # 4. Uploaded DLPK archives in _incoming (if not already known).
+    incoming_dir = os.path.join(depcfg.DLPK_IMPORT_DIR, "_incoming")
+    if os.path.isdir(incoming_dir):
+        for filename in sorted(os.listdir(incoming_dir), key=str.casefold):
+            if filename.lower().endswith(".dlpk"):
+                stem = os.path.splitext(filename)[0].lower()
+                base_stem = re.sub(r'_\d{8}_\d{6}$', '', stem)
+                if include_shadowed or (base_stem not in known_dlpk_stems and stem not in known_dlpk_stems):
+                    add_candidate(os.path.join(incoming_dir, filename), "dlpk")
+                    known_dlpk_stems.add(base_stem)
+                    known_dlpk_stems.add(stem)
+
+    # 5. DLPK extracted folders: ONLY scan if no corresponding .dlpk package exists.
+    if os.path.isdir(depcfg.DLPK_IMPORT_DIR):
+        for entry in sorted(os.listdir(depcfg.DLPK_IMPORT_DIR), key=str.casefold):
+            if entry.startswith("_") or entry.startswith("."):
+                continue
+            base_entry = re.sub(r'_\d{8}_\d{6}$', '', entry.lower())
+            if not include_shadowed and (base_entry in known_dlpk_stems or entry.lower() in known_dlpk_stems):
+                continue
+            entry_path = os.path.join(depcfg.DLPK_IMPORT_DIR, entry)
+            if os.path.isfile(entry_path):
+                add_candidate(entry_path, "dlpk")
+            elif os.path.isdir(entry_path):
+                for filename in sorted(os.listdir(entry_path), key=str.casefold):
+                    add_candidate(os.path.join(entry_path, filename), "dlpk")
+
+    print(f"--> [list_models] CANDIDATES: {len(candidates)}", flush=True)
+    models = []
+    for canonical_path in sorted(candidates, key=str.casefold):
+        candidate = candidates[canonical_path]
+        fp, source = candidate["path"], candidate["source"]
+        filename = os.path.basename(fp)
+        print(f"--> [list_models] {source} {filename}", flush=True)
+
+        is_dlpk = fp.lower().endswith(".dlpk") or source == "dlpk"
+        ckpt = {}
+        if fp.lower().endswith(".dlpk"):
+            emd_data = _read_dlpk_metadata(fp)
+            if emd_data:
+                b_info = emd_data.get("BraeinAI", {}) if isinstance(emd_data.get("BraeinAI"), dict) else {}
+                params = emd_data.get("ModelParameters", {}) if isinstance(emd_data.get("ModelParameters"), dict) else {}
+                ckpt = {
+                    "model_name": b_info.get("ModelName") or os.path.splitext(filename)[0],
+                    "model_type": b_info.get("ModelTypeBraein", "mask_rcnn"),
+                    "architecture": b_info.get("Architecture", emd_data.get("ModelConfiguration", "MaskRCNN")),
+                    "backbone": b_info.get("Backbone", params.get("backbone", "resnet50")),
+                    "mode": b_info.get("Mode", params.get("mode", "binary")),
+                    "epoch": b_info.get("Epoch", 0),
+                    "best_iou": float(b_info.get("BestIoU", 0.0) or 0.0),
+                    "tile_size": int(emd_data.get("ImageHeight", 256)),
+                    "class_names": _class_names_from_emd(emd_data),
+                    "is_dlpk": True,
+                    "extra_info": b_info,
+                }
+            else:
+                if source == "dlpk":
+                    continue
+                ckpt = {"model_name": os.path.splitext(filename)[0], "is_dlpk": True}
+        elif source == "dlpk" or _read_adjacent_emd_metadata(fp):
+            emd_data = _read_adjacent_emd_metadata(fp)
+            if emd_data:
+                b_info = emd_data.get("BraeinAI", {}) if isinstance(emd_data.get("BraeinAI"), dict) else {}
+                params = emd_data.get("ModelParameters", {}) if isinstance(emd_data.get("ModelParameters"), dict) else {}
+                ckpt = {
+                    "model_name": b_info.get("ModelName") or os.path.splitext(filename)[0],
+                    "model_type": b_info.get("ModelTypeBraein", "mask_rcnn"),
+                    "architecture": b_info.get("Architecture", emd_data.get("ModelConfiguration", "MaskRCNN")),
+                    "backbone": b_info.get("Backbone", params.get("backbone", "resnet50")),
+                    "mode": b_info.get("Mode", params.get("mode", "binary")),
+                    "epoch": b_info.get("Epoch", 0),
+                    "best_iou": float(b_info.get("BestIoU", 0.0) or 0.0),
+                    "tile_size": int(emd_data.get("ImageHeight", 256)),
+                    "class_names": _class_names_from_emd(emd_data),
+                    "is_dlpk": True,
+                    "extra_info": b_info,
+                }
+            else:
+                if source == "dlpk":
+                    continue
+                ckpt = {"model_name": os.path.splitext(filename)[0], "is_dlpk": True}
+        else:
+            try:
+                mtime = os.path.getmtime(fp)
+            except OSError:
+                mtime = 0
+            cache_key = (canonical_path, mtime)
+            if cache_key in _CHECKPOINT_META_CACHE:
+                ckpt = _CHECKPOINT_META_CACHE[cache_key]
+            else:
+                try:
+                    ckpt = safe_torch_load(fp, map_location="cpu", context="list_models")
+                except Exception:
+                    ckpt = {}
+                if not isinstance(ckpt, dict):
+                    ckpt = {}
+                if ckpt and "model_state_dict" not in ckpt:
+                    values = list(ckpt.values())[:8]
+                    if values and all(hasattr(value, "shape") for value in values):
+                        continue
+                _CHECKPOINT_META_CACHE[cache_key] = ckpt
+
+        extra_info = ckpt.get("extra_info", {})
+        if not isinstance(extra_info, dict):
+            extra_info = {}
+
+        class_meta = {
+            "class_names": ckpt.get("class_names") or ckpt.get("classes"),
+            "extra_info": extra_info,
+        }
+        if is_dlpk:
+            emd_meta = _read_dlpk_metadata(fp) if fp.lower().endswith(".dlpk") else _read_adjacent_emd_metadata(fp)
+            emd_classes = _class_names_from_emd(emd_meta) if emd_meta else None
+            if emd_classes:
+                class_meta["class_names"] = emd_classes
+
+        model_classes = _normalise_model_class_names(class_meta)
+        try:
+            modified_ts = os.path.getmtime(fp)
+            size_mb = round(os.path.getsize(fp) / (1024 * 1024), 2)
+            modified = datetime.fromtimestamp(modified_ts).strftime("%Y-%m-%d %H:%M:%S")
+        except OSError:
+            modified_ts, size_mb, modified = 0, 0.0, ""
+
+        model_name = str(ckpt.get("model_name") or os.path.splitext(filename)[0])
+        if source == "project":
+            label_value = str(
+                ckpt.get("label")
+                or os.path.basename(os.path.dirname(os.path.dirname(fp)))
+            )
+        else:
+            fg_classes = [c for c in model_classes if str(c).lower().strip() not in ("background", "__background__", "nodata", "no_data", "1", "0", "")]
+            if fg_classes:
+                label_value = fg_classes[0]
+            else:
+                label_value = infer_foreground_class(model_name or filename, fallback=str(ckpt.get("label") or "building"))
+        if label_value.lower() in ("models", "saved", "dlpk", "dlpk_imported", "imported"):
+            label_value = infer_foreground_class(model_name or filename, fallback="building")
+
+        models.append({
+            "model_id": uuid.uuid5(uuid.NAMESPACE_URL, canonical_path).hex,
+            "label": label_value,
+            "filename": filename,
+            "filepath": fp,
+            "epoch": ckpt.get("epoch", 0),
+            "best_iou": float(ckpt.get("best_iou", 0.0) or 0.0),
+            "backbone": ckpt.get("backbone", "unet"),
+            "model_type": ckpt.get("model_type", "unet"),
+            "mode": str(ckpt.get("mode", "binary")).lower(),
+            "class_names": model_classes,
+            "tile_size": int(ckpt.get("tile_size", ckpt.get("target_size", 256)) or 256),
+            "architecture": ckpt.get("architecture", ""),
+            "model_name": model_name,
+            "source": "dlpk" if is_dlpk else source,
+            "size_mb": size_mb,
+            "modified": modified,
+            "modified_timestamp": modified_ts,
+            "extra_info": extra_info,
+            "is_dlpk": is_dlpk,
+            "is_finetuned": bool(ckpt.get("fine_tuned_from")),
+        })
+    return models
+
 @app.get("/api/models", dependencies=[Depends(require_api_key)])
 async def list_models():
     """
     Return a deterministic model registry for the Load Trained Model dialog.
-
-    A checkpoint may be reachable through more than one configured discovery
-    root. Collect candidates first, canonicalise paths, and apply a fixed
-    source precedence before reading metadata. Never rely on os.listdir(),
-    os.walk(), or set iteration order for the dropdown order.
     """
     try:
         print("--> Inside list_models() !!", flush=True)
-        candidates = {}
         source_priority = {"saved": 0, "project": 1, "imported": 2, "dlpk": 3}
-
-        def add_candidate(fp, source):
-            if not fp:
-                return
-            fp_norm = fp.lower().replace("\\", "/")
-            # Ignore TorchScript, intermediate extraction artifacts, backups, and partial chunks
-            if any(ign in fp_norm for ign in (
-                ".torchscript",
-                "_from_dlpk",
-                ".bak",
-                ".part",
-                "/torchmetrics/",
-                "/segment-anything/",
-                "/segment_anything/",
-                "/site-packages/",
-                "/__pycache__/",
-                "/.git/"
-            )):
-                return
-            try:
-                if not os.path.isfile(fp):
-                    return
-                if not fp.lower().endswith((".pth", ".pt", ".ckpt", ".dlpk")):
-                    return
-                canonical = os.path.normcase(os.path.realpath(os.path.abspath(fp)))
-            except (OSError, TypeError, ValueError):
-                return
-
-            current = candidates.get(canonical)
-            candidate = {
-                "path": os.path.abspath(fp),
-                "source": source,
-                "priority": source_priority.get(source, 99),
-            }
-            if current is None or candidate["priority"] < current["priority"]:
-                candidates[canonical] = candidate
-
-        # 1. User-saved models (.dlpk packages and curated checkpoints).
-        standard_saved = os.path.join("models", "saved")
-        known_dlpk_stems = set()
-        if os.path.isdir(standard_saved):
-            for filename in sorted(os.listdir(standard_saved), key=str.casefold):
-                if filename.lower().endswith(".dlpk"):
-                    stem = os.path.splitext(filename)[0].lower()
-                    known_dlpk_stems.add(stem)
-                    add_candidate(os.path.join(standard_saved, filename), "saved")
-            for filename in sorted(os.listdir(standard_saved), key=str.casefold):
-                if filename.lower().endswith((".pth", ".pt", ".ckpt")):
-                    stem = os.path.splitext(filename)[0].lower()
-                    if stem in known_dlpk_stems or stem.endswith("_1class"):
-                        continue
-                    add_candidate(os.path.join(standard_saved, filename), "saved")
-
-        # 2. Imported native checkpoints.
-        imported_dir = os.path.join("models", "imported")
-        if os.path.isdir(imported_dir):
-            for filename in sorted(os.listdir(imported_dir), key=str.casefold):
-                add_candidate(os.path.join(imported_dir, filename), "imported")
-
-        # 3. Project checkpoints: active model weights from label training.
-        labels_root = "labels"
-        if os.path.isdir(labels_root):
-            for label_name in sorted(os.listdir(labels_root), key=str.casefold):
-                model_dir = os.path.join(labels_root, label_name, "models")
-                if not os.path.isdir(model_dir):
-                    continue
-                for filename in sorted(os.listdir(model_dir), key=str.casefold):
-                    add_candidate(os.path.join(model_dir, filename), "project")
-
-        # 4. Uploaded DLPK archives in _incoming (if not already known).
-        incoming_dir = os.path.join(depcfg.DLPK_IMPORT_DIR, "_incoming")
-        if os.path.isdir(incoming_dir):
-            for filename in sorted(os.listdir(incoming_dir), key=str.casefold):
-                if filename.lower().endswith(".dlpk"):
-                    stem = os.path.splitext(filename)[0].lower()
-                    base_stem = re.sub(r'_\d{8}_\d{6}$', '', stem)
-                    if base_stem not in known_dlpk_stems and stem not in known_dlpk_stems:
-                        add_candidate(os.path.join(incoming_dir, filename), "dlpk")
-                        known_dlpk_stems.add(base_stem)
-                        known_dlpk_stems.add(stem)
-
-        # 5. DLPK extracted folders: ONLY scan if no corresponding .dlpk package exists.
-        if os.path.isdir(depcfg.DLPK_IMPORT_DIR):
-            for entry in sorted(os.listdir(depcfg.DLPK_IMPORT_DIR), key=str.casefold):
-                if entry.startswith("_") or entry.startswith("."):
-                    continue
-                base_entry = re.sub(r'_\d{8}_\d{6}$', '', entry.lower())
-                if base_entry in known_dlpk_stems or entry.lower() in known_dlpk_stems:
-                    continue
-                entry_path = os.path.join(depcfg.DLPK_IMPORT_DIR, entry)
-                if os.path.isfile(entry_path):
-                    add_candidate(entry_path, "dlpk")
-                elif os.path.isdir(entry_path):
-                    for filename in sorted(os.listdir(entry_path), key=str.casefold):
-                        add_candidate(os.path.join(entry_path, filename), "dlpk")
-
-        print(f"--> [list_models] CANDIDATES: {len(candidates)}", flush=True)
-        models = []
-        for canonical_path in sorted(candidates, key=str.casefold):
-            candidate = candidates[canonical_path]
-            fp, source = candidate["path"], candidate["source"]
-            filename = os.path.basename(fp)
-            print(f"--> [list_models] {source} {filename}", flush=True)
-
-            is_dlpk = fp.lower().endswith(".dlpk") or source == "dlpk"
-            ckpt = {}
-            if fp.lower().endswith(".dlpk"):
-                emd_data = _read_dlpk_metadata(fp)
-                if emd_data:
-                    b_info = emd_data.get("BraeinAI", {}) if isinstance(emd_data.get("BraeinAI"), dict) else {}
-                    params = emd_data.get("ModelParameters", {}) if isinstance(emd_data.get("ModelParameters"), dict) else {}
-                    ckpt = {
-                        "model_name": b_info.get("ModelName") or os.path.splitext(filename)[0],
-                        "model_type": b_info.get("ModelTypeBraein", "mask_rcnn"),
-                        "architecture": b_info.get("Architecture", emd_data.get("ModelConfiguration", "MaskRCNN")),
-                        "backbone": b_info.get("Backbone", params.get("backbone", "resnet50")),
-                        "mode": b_info.get("Mode", params.get("mode", "binary")),
-                        "epoch": b_info.get("Epoch", 0),
-                        "best_iou": float(b_info.get("BestIoU", 0.0) or 0.0),
-                        "tile_size": int(emd_data.get("ImageHeight", 256)),
-                        "class_names": _class_names_from_emd(emd_data),
-                        "is_dlpk": True,
-                        "extra_info": b_info,
-                    }
-                else:
-                    if source == "dlpk":
-                        continue
-                    ckpt = {"model_name": os.path.splitext(filename)[0], "is_dlpk": True}
-            elif source == "dlpk" or _read_adjacent_emd_metadata(fp):
-                emd_data = _read_adjacent_emd_metadata(fp)
-                if emd_data:
-                    b_info = emd_data.get("BraeinAI", {}) if isinstance(emd_data.get("BraeinAI"), dict) else {}
-                    params = emd_data.get("ModelParameters", {}) if isinstance(emd_data.get("ModelParameters"), dict) else {}
-                    ckpt = {
-                        "model_name": b_info.get("ModelName") or os.path.splitext(filename)[0],
-                        "model_type": b_info.get("ModelTypeBraein", "mask_rcnn"),
-                        "architecture": b_info.get("Architecture", emd_data.get("ModelConfiguration", "MaskRCNN")),
-                        "backbone": b_info.get("Backbone", params.get("backbone", "resnet50")),
-                        "mode": b_info.get("Mode", params.get("mode", "binary")),
-                        "epoch": b_info.get("Epoch", 0),
-                        "best_iou": float(b_info.get("BestIoU", 0.0) or 0.0),
-                        "tile_size": int(emd_data.get("ImageHeight", 256)),
-                        "class_names": _class_names_from_emd(emd_data),
-                        "is_dlpk": True,
-                        "extra_info": b_info,
-                    }
-                else:
-                    if source == "dlpk":
-                        continue
-                    ckpt = {"model_name": os.path.splitext(filename)[0], "is_dlpk": True}
-            else:
-                try:
-                    mtime = os.path.getmtime(fp)
-                except OSError:
-                    mtime = 0
-                cache_key = (canonical_path, mtime)
-                if cache_key in _CHECKPOINT_META_CACHE:
-                    ckpt = _CHECKPOINT_META_CACHE[cache_key]
-                else:
-                    try:
-                        ckpt = safe_torch_load(fp, map_location="cpu", context="list_models")
-                    except Exception:
-                        ckpt = {}
-                    if not isinstance(ckpt, dict):
-                        ckpt = {}
-                    if ckpt and "model_state_dict" not in ckpt:
-                        values = list(ckpt.values())[:8]
-                        if values and all(hasattr(value, "shape") for value in values):
-                            continue
-                    _CHECKPOINT_META_CACHE[cache_key] = ckpt
-
-            extra_info = ckpt.get("extra_info", {})
-            if not isinstance(extra_info, dict):
-                extra_info = {}
-
-            class_meta = {
-                "class_names": ckpt.get("class_names") or ckpt.get("classes"),
-                "extra_info": extra_info,
-            }
-            if is_dlpk:
-                emd_meta = _read_dlpk_metadata(fp) if fp.lower().endswith(".dlpk") else _read_adjacent_emd_metadata(fp)
-                emd_classes = _class_names_from_emd(emd_meta) if emd_meta else None
-                if emd_classes:
-                    class_meta["class_names"] = emd_classes
-
-            model_classes = _normalise_model_class_names(class_meta)
-            try:
-                modified_ts = os.path.getmtime(fp)
-                size_mb = round(os.path.getsize(fp) / (1024 * 1024), 2)
-                modified = datetime.fromtimestamp(modified_ts).strftime("%Y-%m-%d %H:%M:%S")
-            except OSError:
-                modified_ts, size_mb, modified = 0, 0.0, ""
-
-            model_name = str(ckpt.get("model_name") or os.path.splitext(filename)[0])
-            if source == "project":
-                label_value = str(
-                    ckpt.get("label")
-                    or os.path.basename(os.path.dirname(os.path.dirname(fp)))
-                )
-            else:
-                fg_classes = [c for c in model_classes if str(c).lower().strip() not in ("background", "__background__", "nodata", "no_data", "1", "0", "")]
-                if fg_classes:
-                    label_value = fg_classes[0]
-                else:
-                    label_value = infer_foreground_class(model_name or filename, fallback=str(ckpt.get("label") or "building"))
-            if label_value.lower() in ("models", "saved", "dlpk", "dlpk_imported", "imported"):
-                label_value = infer_foreground_class(model_name or filename, fallback="building")
-
-            models.append({
-                # Stable identity for clients that need a persistent option key.
-                # Keep filepath as the actual value sent to /api/models/load.
-                "model_id": uuid.uuid5(uuid.NAMESPACE_URL, canonical_path).hex,
-                "label": label_value,
-                "filename": filename,
-                "filepath": fp,
-                "epoch": ckpt.get("epoch", 0),
-                "best_iou": float(ckpt.get("best_iou", 0.0) or 0.0),
-                "backbone": ckpt.get("backbone", "unet"),
-                "model_type": ckpt.get("model_type", "unet"),
-                "mode": str(ckpt.get("mode", "binary")).lower(),
-                "class_names": model_classes,
-                "tile_size": int(ckpt.get("tile_size", ckpt.get("target_size", 256)) or 256),
-                "architecture": ckpt.get("architecture", ""),
-                "model_name": model_name,
-                "source": "dlpk" if is_dlpk else source,
-                "size_mb": size_mb,
-                "modified": modified,
-                "modified_timestamp": modified_ts,
-                "extra_info": extra_info,
-                "is_dlpk": is_dlpk,
-                "is_finetuned": bool(ckpt.get("fine_tuned_from")),
-            })
+        models = _discover_model_records()
 
         # Deduplicate models by logical identity so users never see repeated entries for the same model
         deduped = {}
         for m in models:
-            m_name = (m.get("model_name") or os.path.splitext(m.get("filename", ""))[0]).strip()
-            clean_name = re.sub(r'_\d{8}_\d{6}$', '', m_name)
-            dedup_key = clean_name.lower()
+            dedup_key = _model_dedup_key(m.get("model_name"), m.get("filename", ""))
             
             if dedup_key not in deduped:
                 deduped[dedup_key] = m
@@ -3139,40 +3139,93 @@ async def api_models_download(path: str):
     except Exception as exc:
         traceback.print_exc(); return JSONResponse({"success": False, "error": str(exc)}, status_code=500)
 
-def _delete_model_file(raw_path: str):
+def _remove_single_model_artifact(resolved_path: str, deleted_list: List[str]):
+    canonical = os.path.normcase(os.path.realpath(resolved_path))
+    if os.path.exists(resolved_path):
+        os.remove(resolved_path)
+        deleted_list.append(resolved_path)
+    for k in [key for key in list(_CHECKPOINT_META_CACHE.keys()) if key[0] == canonical]:
+        _CHECKPOINT_META_CACHE.pop(k, None)
+
+    parent_dir = os.path.dirname(resolved_path)
+    stem = os.path.splitext(os.path.basename(resolved_path))[0]
+    for sidecar_name in (f"{stem}.emd", f"{stem}_from_dlpk.pth", f"{stem}_1class.pth", f"{stem}.torchscript.pt"):
+        sidecar = os.path.join(parent_dir, sidecar_name)
+        if os.path.isfile(sidecar):
+            try:
+                safe_sidecar = _safe_path(sidecar, depcfg.MODEL_ROOTS + depcfg.EXPORT_ROOTS, "model sidecar")
+                os.remove(safe_sidecar)
+            except Exception:
+                pass
+
+    # Clean up extracted DLPK cache folder if deleting an uploaded archive or unpacked file inside dlpk_imported
+    dlpk_import_real = os.path.realpath(depcfg.DLPK_IMPORT_DIR)
+    incoming_dir = os.path.realpath(os.path.join(dlpk_import_real, "_incoming"))
+    if resolved_path.lower().endswith(".dlpk") and os.path.normcase(os.path.dirname(resolved_path)) == os.path.normcase(incoming_dir):
+        base_stem = re.sub(r'_\d{8}_\d{6}$', '', stem)
+        for cand_name in {stem, dlpk._safe_stem(stem), base_stem, dlpk._safe_stem(base_stem)}:
+            if not cand_name:
+                continue
+            cand_dir = os.path.realpath(os.path.join(dlpk_import_real, cand_name))
+            try:
+                if os.path.isdir(cand_dir) and os.path.normcase(os.path.commonpath([cand_dir, dlpk_import_real])) == os.path.normcase(dlpk_import_real) and cand_dir != incoming_dir:
+                    shutil.rmtree(cand_dir, ignore_errors=True)
+            except Exception:
+                pass
+    else:
+        try:
+            parent_real = os.path.realpath(parent_dir)
+            if (
+                os.path.normcase(os.path.commonpath([parent_real, dlpk_import_real])) == os.path.normcase(dlpk_import_real)
+                and parent_real not in (dlpk_import_real, incoming_dir)
+                and not any(f.lower().endswith((".pth", ".pt", ".ckpt", ".dlpk")) and "_from_dlpk" not in f.lower() for f in os.listdir(parent_real))
+            ):
+                shutil.rmtree(parent_real, ignore_errors=True)
+        except Exception:
+            pass
+
+def _delete_model_file(raw_path: str, model_name: Optional[str] = None, remove_duplicates: bool = False):
     if not raw_path or not str(raw_path).strip():
         return JSONResponse({"success": False, "error": "Model path is required"}, status_code=400)
     resolved = _safe_path(raw_path, depcfg.MODEL_ROOTS + depcfg.EXPORT_ROOTS, "model path")
     if not resolved.lower().endswith((".pth", ".pt", ".ckpt", ".dlpk")):
         return JSONResponse({"success": False, "error": "Only .pth, .pt, .ckpt or .dlpk model files can be deleted"}, status_code=400)
-    if not os.path.exists(resolved):
+
+    target_canon = os.path.normcase(os.path.realpath(resolved))
+    target_keys = set()
+    if model_name and str(model_name).strip():
+        target_keys.add(_model_dedup_key(model_name, os.path.basename(resolved)))
+
+    all_records = _discover_model_records(include_shadowed=True) if (remove_duplicates or not os.path.exists(resolved)) else []
+    for rec in all_records:
+        if os.path.normcase(os.path.realpath(rec.get("filepath", ""))) == target_canon:
+            target_keys.add(_model_dedup_key(rec.get("model_name"), rec.get("filename", "")))
+
+    deleted = []
+    if os.path.exists(resolved):
+        _remove_single_model_artifact(resolved, deleted)
+
+    if remove_duplicates and target_keys:
+        for rec in all_records:
+            fp = rec.get("filepath", "")
+            rec_key = _model_dedup_key(rec.get("model_name"), rec.get("filename", ""))
+            if rec_key in target_keys and os.path.exists(fp):
+                safe_fp = _safe_path(fp, depcfg.MODEL_ROOTS + depcfg.EXPORT_ROOTS, "model path")
+                if os.path.normcase(os.path.realpath(safe_fp)) != target_canon:
+                    _remove_single_model_artifact(safe_fp, deleted)
+
+    if not deleted:
         return JSONResponse({"success": False, "error": "Not found"}, status_code=404)
-    os.remove(resolved)
-
-    canonical = os.path.normcase(os.path.realpath(resolved))
-    for k in [key for key in list(_CHECKPOINT_META_CACHE.keys()) if key[0] == canonical]:
-        _CHECKPOINT_META_CACHE.pop(k, None)
-
-    # Clean up extracted DLPK cache folder if deleting an uploaded archive in _incoming
-    incoming_dir = os.path.realpath(os.path.join(depcfg.DLPK_IMPORT_DIR, "_incoming"))
-    if resolved.lower().endswith(".dlpk") and os.path.normcase(os.path.dirname(resolved)) == os.path.normcase(incoming_dir):
-        stem = os.path.splitext(os.path.basename(resolved))[0]
-        base_stem = re.sub(r'_\d{8}_\d{6}$', '', stem)
-        for cand_name in {stem, dlpk._safe_stem(stem), base_stem, dlpk._safe_stem(base_stem)}:
-            if not cand_name:
-                continue
-            cand_dir = os.path.realpath(os.path.join(depcfg.DLPK_IMPORT_DIR, cand_name))
-            try:
-                if os.path.isdir(cand_dir) and os.path.normcase(os.path.commonpath([cand_dir, os.path.realpath(depcfg.DLPK_IMPORT_DIR)])) == os.path.normcase(os.path.realpath(depcfg.DLPK_IMPORT_DIR)) and cand_dir != incoming_dir:
-                    shutil.rmtree(cand_dir, ignore_errors=True)
-            except Exception:
-                pass
-    return JSONResponse({"success": True})
+    return JSONResponse({"success": True, "deleted": deleted, "count": len(deleted)})
 
 @app.post("/api/models/delete", dependencies=[Depends(require_api_key)])
 async def api_models_delete_post(data: Dict):
     try:
-        return _delete_model_file(data.get("path") or data.get("model_path") or "")
+        return _delete_model_file(
+            data.get("path") or data.get("model_path") or "",
+            model_name=data.get("model_name"),
+            remove_duplicates=bool(data.get("remove_duplicates", True)),
+        )
     except HTTPException as exc:
         return JSONResponse({"success": False, "error": exc.detail}, status_code=exc.status_code)
     except Exception as e:
