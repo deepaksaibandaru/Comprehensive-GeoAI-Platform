@@ -576,7 +576,7 @@ function applyStatusData(d) {
     set('projectsChips', d.total_chips_all || 0); 
     set('projectsModels', d.models_count || 0);
 
-    if (d.selected_label && !isAnnotationLoaded) { const e = document.getElementById('activeLabelDisplay'); if (e) e.textContent = d.selected_label; currentLabel = d.selected_label; }
+    if (d.selected_label && !['unlabeled', 'unknown', 'default', 'background'].includes(String(d.selected_label).toLowerCase()) && !isAnnotationLoaded && !currentProjectId && (!currentLabel || currentLabel === 'st')) { const e = document.getElementById('activeLabelDisplay'); if (e) e.textContent = d.selected_label; currentLabel = d.selected_label; }
     if (d.model_backbone) currentBackbone = d.model_backbone;
     if (d.bounds) { window.trainingState = window.trainingState || {}; window.trainingState.bounds = d.bounds; }
     if (d.training_zoom !== undefined) trainingZoom = d.training_zoom;
@@ -795,9 +795,12 @@ async function selectProject(projectId) {
         if (!d.success) return;
         currentProjectId = projectId; selectedProjectData = d.project; classNames = d.project.labels || ['background']; allLabels = [...classNames];
         if (d.project.training_zoom) { trainingZoom = d.project.training_zoom; trainingGsd = d.project.training_gsd; trainingService = d.project.training_service; }
-        const firstLabel = classNames.find(l => l !== 'background' && l !== 'default') || 'st'; currentLabel = firstLabel;
-        document.getElementById('projectSelect').value = projectId; document.getElementById('projectInfo').style.display = 'block'; document.getElementById('projectName').textContent = d.project.name; document.getElementById('projectLabels').textContent = classNames.join(', '); document.getElementById('projectAnnCount').textContent = '0'; document.getElementById('projectChipCount').textContent = d.project.chips_count || 0; document.getElementById('evalProjectName').textContent = d.project.name; document.getElementById('activeLabelDisplay').textContent = currentLabel; document.getElementById('objectLabel').value = currentLabel;
-        refreshLabelDropdown(); if (drawnItems) { drawnItems.clearLayers(); drawnShapes = []; updateObjectCount(); }
+        const firstLabel = classNames.find(l => !['background', 'default', 'unknown', 'unlabeled'].includes(String(l).toLowerCase())) || '';
+        currentLabel = firstLabel || 'st';
+        document.getElementById('projectSelect').value = projectId; document.getElementById('projectInfo').style.display = 'block'; document.getElementById('projectName').textContent = d.project.name; document.getElementById('projectLabels').textContent = classNames.join(', '); document.getElementById('projectAnnCount').textContent = '0'; document.getElementById('projectChipCount').textContent = d.project.chips_count || 0; document.getElementById('evalProjectName').textContent = d.project.name; document.getElementById('activeLabelDisplay').textContent = currentLabel; document.getElementById('objectLabel').value = firstLabel;
+        refreshLabelDropdown();
+        if (firstLabel) selectLabel(firstLabel);
+        if (drawnItems) { drawnItems.clearLayers(); drawnShapes = []; updateObjectCount(); }
         loadAnnotationList(projectId); addLog('success', 'Loaded project: ' + d.project.name);
     } catch(e) { addLog('error', 'Select error: ' + e.message); }
 }
@@ -1345,14 +1348,19 @@ function loadSelectedAnnotationFromModal() {
     if (selectedModalIndex < 0) { addLog('warning', 'Select a file first'); return; }
     const a = modalAnnotationFiles[selectedModalIndex]; if (!a) return;
     if (a._features && a._features.length) { displayAndZoomAnnotations(a._features, a); return; }
-    fetch('/api/annotations/load_file', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({filename: a.filename, filepath: a.filepath, project_id: currentProjectId}) })
+    const activeUiLabel = (typeof getActiveAnnotationLabel === 'function') ? getActiveAnnotationLabel() : '';
+    const requestedLabel = (activeUiLabel && activeUiLabel !== 'annotation') ? activeUiLabel : undefined;
+    fetch('/api/annotations/load_file', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({filename: a.filename, filepath: a.filepath, project_id: currentProjectId, active_label: requestedLabel}) })
     .then(r => r.json()).then(d => { if (d.success && d.features) { a._features = d.features; if (d.label && d.label !== 'unlabeled') a.label = d.label; displayAndZoomAnnotations(d.features, a); } else addLog('error', 'Load failed: ' + (d.error || '')); }).catch(e => addLog('error', 'Load error: ' + e.message));
 }
 
 function displayAndZoomAnnotations(features, ann) {
     if (!features || !features.length || !drawnItems) return;
     drawnItems.clearLayers(); let bounds = null, count = 0;
-    const fileLabel = (ann && ann.label && ann.label !== 'unlabeled') ? ann.label : currentLabel;
+    const activeUiLabel = (typeof getActiveAnnotationLabel === 'function') ? getActiveAnnotationLabel() : currentLabel;
+    const rawAnnLabel = (ann && typeof ann.label === 'string') ? ann.label.trim() : '';
+    const hasExplicitFileLabel = !!(rawAnnLabel && !['unlabeled', 'unknown', 'default', 'background'].includes(rawAnnLabel.toLowerCase()));
+    const fileLabel = hasExplicitFileLabel ? rawAnnLabel : ((activeUiLabel && activeUiLabel !== 'annotation') ? activeUiLabel : currentLabel);
     const annotationModelType = getSelectedProjectAnnotationModelType(), isBoxProject = isBoxAnnotationModel(annotationModelType);
     features.forEach(sourceFeature => {
         try {

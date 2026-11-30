@@ -1182,7 +1182,10 @@ async def create_project(data: Dict):
         model_default_task = {"unet": "Semantic Segmentation", "classic_cnn": "Classification", "rcnn": "Object Detection", "fast_rcnn": "Object Detection", "mask_rcnn": "Instance Segmentation", "yolo": "Object Detection"}.get(canonical_model_type, "Semantic Segmentation")
         new_project = {"id": project_id, "name": name, "created": datetime.now().strftime("%m/%d/%Y, %I:%M:%S %p"), "updated": datetime.now().strftime("%m/%d/%Y, %I:%M:%S %p"), "labels": labels, "annotations_count": 0, "chips_count": 0, "has_model": False, "model_path": None, "evaluation_score": None, "image_path": None, "annotation_path": None, "dataset_dir": None, "task_type": data.get("task_type", model_default_task), "dataset_type": data.get("dataset_type", "Optical Satellite Imagery"), "model_type": display_model_type, "model_type_key": canonical_model_type, "feature_extractor": data.get("feature_extractor", "unet"), "fuse_at": data.get("fuse_at", "bottleneck"), "support_weight": float(data.get("support_weight", 0.3)), "description": data.get("description", ""), "mode": data.get("mode", "binary"), "crs": data.get("crs", "EPSG:4326")}
         projects.insert(0, new_project); save_projects(projects)
+        first_fg_label = next((l for l in labels if str(l).lower() not in ("background", "default", "unknown", "unlabeled")), None)
         training_state.current_project_id = new_project["id"]; training_state.class_names = labels; training_state.num_classes = len(labels); training_state.mode = new_project["mode"]; training_state.model_backbone = new_project["feature_extractor"]; training_state.model_type = canonical_model_type
+        training_state.current_label = first_fg_label; training_state.selected_label = first_fg_label
+        training_state.annotation_data, training_state.annotation_file_path, training_state.total_annotations = None, None, 0
         return JSONResponse({"success": True, "project": new_project})
     except Exception as e:
         traceback.print_exc(); return JSONResponse({"success": False, "error": str(e)}, status_code=500)
@@ -1220,12 +1223,24 @@ async def select_project(project_id: str):
                         if feats: lbl = feats[0].get("properties", {}).get("class_name") or feats[0].get("properties", {}).get("label")
                     all_annotations.append({"filename": fname, "filepath": fp, "label": lbl or "unlabeled", "features": d.get("features", []), "count": len(d.get("features", [])), "modified": datetime.fromtimestamp(os.path.getmtime(fp)).strftime("%Y-%m-%d %H:%M:%S"), "project_id": data_pid or "", "bounds": d.get("bounds")})
                 except Exception: pass
+        proj_fg_labels = [l for l in training_state.class_names if str(l).lower() not in ("background", "default", "unknown", "unlabeled")]
+        proj_fg_lookup = {str(l).lower(): l for l in proj_fg_labels}
+        chosen_label = proj_fg_labels[0] if proj_fg_labels else None
         if all_annotations:
-            all_annotations.sort(key=lambda x: x["count"], reverse=True)
+            all_annotations.sort(key=lambda x: (1 if x.get("project_id") == project_id else 0, x["count"]), reverse=True)
             best = all_annotations[0]
-            training_state.annotation_data = {"features": best["features"]}; training_state.annotation_file_path = best["filepath"]; training_state.total_annotations = best["count"]
-            training_state.current_label = best["label"] if best["label"] != "unlabeled" else (next((l for l in training_state.class_names if l != "background"), "building"))
-            training_state.selected_label = training_state.current_label
+            best_lbl = str(best.get("label") or "").strip()
+            best_belongs = (best.get("project_id") == project_id) or (best_lbl.lower() in proj_fg_lookup)
+            if best_belongs:
+                training_state.annotation_data = {"features": best["features"]}; training_state.annotation_file_path = best["filepath"]; training_state.total_annotations = best["count"]
+                if best_lbl and best_lbl.lower() not in ("unlabeled", "unknown", "default", "background") and (best_lbl.lower() in proj_fg_lookup or not proj_fg_labels):
+                    chosen_label = proj_fg_lookup.get(best_lbl.lower(), best_lbl)
+            else:
+                training_state.annotation_data, training_state.annotation_file_path, training_state.total_annotations = None, None, 0
+        else:
+            training_state.annotation_data, training_state.annotation_file_path, training_state.total_annotations = None, None, 0
+        training_state.current_label = chosen_label
+        training_state.selected_label = chosen_label
         return JSONResponse({"success": True, "project": project, "annotations_count": training_state.total_annotations, "current_project_id": project_id, "model_type_key": project.get("model_type_key", "unet"), "available_annotations": [{"filename": a["filename"], "count": a["count"], "label": a["label"]} for a in all_annotations]})
     except Exception as e:
         traceback.print_exc(); return JSONResponse({"success": False, "error": str(e)}, status_code=500)
@@ -1305,6 +1320,7 @@ async def create_label(data: Dict):
         idx = load_labels_index()
         if safe not in idx["labels"]: idx["labels"].append(safe); save_labels_index(idx)
         training_state.class_names, training_state.num_classes = labels, len(labels)
+        training_state.current_label, training_state.selected_label = safe, safe
         ensure_label_folders(safe)
         return JSONResponse({"success": True, "label": safe, "all_labels": labels, "num_classes": len(labels)})
     except Exception as e:
@@ -2613,9 +2629,12 @@ async def api_load_annotation_file(data: Dict):
         if not target: return JSONResponse({"success": False, "error": f"File not found. Tried: {candidates}"}, status_code=404)
         with open(target, "r") as f: geojson = json.load(f)
         features = geojson.get("features", []) or []; lbl = geojson.get("label")
-        if not lbl or lbl == "unknown":
+        if not lbl or str(lbl).strip().lower() in ("unknown", "unlabeled"):
             if features: lbl = features[0].get("properties", {}).get("class_name") or features[0].get("properties", {}).get("label")
-        training_state.annotation_data, training_state.annotation_file_path, training_state.total_annotations, training_state.current_label, training_state.selected_label = geojson, target, len(features), lbl or "unlabeled", lbl or "unlabeled"
+        req_active_lbl = (data.get("active_label") or data.get("label") or "").strip()
+        if req_active_lbl.lower() in ("unknown", "unlabeled", "background", "default"): req_active_lbl = ""
+        resolved_lbl = lbl if (lbl and str(lbl).strip().lower() not in ("unknown", "unlabeled")) else (req_active_lbl or training_state.selected_label or training_state.current_label or "unlabeled")
+        training_state.annotation_data, training_state.annotation_file_path, training_state.total_annotations, training_state.current_label, training_state.selected_label = geojson, target, len(features), resolved_lbl, resolved_lbl
         if geojson.get("bounds"): training_state.image_bounds_latlon = geojson["bounds"]
         return JSONResponse({"success": True, "filename": os.path.basename(target), "filepath": target, "label": lbl or "unlabeled", "features": features, "count": len(features), "bounds": geojson.get("bounds")})
     except Exception as e:
