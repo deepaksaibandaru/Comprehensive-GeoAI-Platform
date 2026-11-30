@@ -331,6 +331,9 @@ document.addEventListener('DOMContentLoaded', function() {
     window.addEventListener('resize', function() { setTimeout(function() { if (map) map.invalidateSize(); if (mapPredict) mapPredict.invalidateSize(); if (evalMap) evalMap.invalidateSize(); }, 200); });
 });
 
+const DEFAULT_MAP_CENTER = [26.08, 50.56];
+const DEFAULT_MAP_ZOOM = 11;
+
 function initMapDirect() {
     if (!mapServicesLoaded) { mapServicesReady.then(() => initMapDirect()); return; }
     const c = document.getElementById('map'); if (!c) return;
@@ -338,7 +341,7 @@ function initMapDirect() {
     if (typeof L === 'undefined') { setTimeout(initMapDirect, 500); return; }
     try {
         c.innerHTML = '';
-        map = L.map('map', {center: [25.0, 55.06], zoom: 12, preferCanvas: true});
+        map = L.map('map', {center: DEFAULT_MAP_CENTER, zoom: DEFAULT_MAP_ZOOM, preferCanvas: true});
         currentTileLayer = basemapLayer(); if (currentTileLayer) currentTileLayer.addTo(map); else showBasemapBlocked(c);
         drawnItems = L.featureGroup().addTo(map);
         userAoisLayer = L.featureGroup().addTo(map);
@@ -371,7 +374,7 @@ function initPredictMapDirect() {
     if (typeof L === 'undefined') { setTimeout(initPredictMapDirect, 500); return; }
     try {
         c.innerHTML = '';
-        mapPredict = L.map('mapPredict', {center: [25.0, 55.06], zoom: 12, preferCanvas: true});
+        mapPredict = L.map('mapPredict', {center: DEFAULT_MAP_CENTER, zoom: DEFAULT_MAP_ZOOM, preferCanvas: true});
         window.predictMap = mapPredict;
         window.mapPredictInstance = mapPredict;
         currentPredictTileLayer = basemapLayer(); if (currentPredictTileLayer) currentPredictTileLayer.addTo(mapPredict); else showBasemapBlocked(c);
@@ -392,7 +395,7 @@ function initEvalMap() {
     if (typeof L === 'undefined') { setTimeout(initEvalMap, 500); return; }
     try {
         c.innerHTML = '';
-        evalMap = L.map('mapEval', {center: [25.0, 55.06], zoom: 12, preferCanvas: true});
+        evalMap = L.map('mapEval', {center: DEFAULT_MAP_CENTER, zoom: DEFAULT_MAP_ZOOM, preferCanvas: true});
         const evalBase = basemapLayer(); if (evalBase) evalBase.addTo(evalMap); else showBasemapBlocked(c);
         evalOverlays = L.layerGroup().addTo(evalMap);
         if (!evalDrawnItems) evalDrawnItems = L.featureGroup().addTo(evalMap);
