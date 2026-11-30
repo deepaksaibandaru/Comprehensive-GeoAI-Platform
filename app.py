@@ -631,16 +631,20 @@ def load_checkpoint(model_path, device, requested_num_classes=None):
                         with open(emds[0], "r", encoding="utf-8-sig") as eh:
                             edata = json.load(eh)
                         mfile = os.path.basename(str((edata or {}).get("ModelFile") or (edata or {}).get("model_file") or "").replace("\\", "/"))
+                        is_sam_roads_emd = str((edata or {}).get("Framework") or "").lower() == "samroads" or str((edata or {}).get("ModelConfiguration") or "").lower() == "sam_roads_inference"
                         for cpath in ckpts:
                             if os.path.basename(cpath) == mfile:
                                 preferred = cpath
                                 break
+                        if not preferred and is_sam_roads_emd:
+                            preferred = next((c for c in ckpts if c.lower().endswith(".ckpt")), None)
                     except Exception:
-                        pass
-                    if not preferred:
+                        is_sam_roads_emd = False
+                    if not is_sam_roads_emd and not preferred:
                         preferred = next((c for c in ckpts if c.lower().endswith("_from_dlpk.pth")), ckpts[0])
-                    model_path = preferred
-                    needs_import = False
+                    if preferred:
+                        model_path = preferred
+                        needs_import = False
         if needs_import:
             res = dlpk.import_dlpk(
                 model_path,
@@ -724,11 +728,27 @@ def load_checkpoint(model_path, device, requested_num_classes=None):
     has_retinanet_head = any("head.classification_head" in k for k in state_dict.keys())
     has_ssd_head = any("head.regression_head" in k for k in state_dict.keys()) and not has_retinanet_head
 
+    if "map_decoder.0.weight" in state_dict and "image_encoder.patch_embed.proj.weight" in state_dict:
+        from models.sam_road import SAMRoadPredictor
+        model = SAMRoadPredictor.from_state_dict(state_dict)
+        meta.update({
+            "model_type": "sam_road",
+            "architecture": "SAMRoad",
+            "backbone": "vit_b",
+            "mode": "binary",
+            "num_classes": 2,
+            "class_names": ["background", "road"],
+            "tile_size": model.image_size,
+            "target_size": model.image_size,
+        })
+        model.to(device)
+        model.eval()
+        return model, meta
+
     if any(k.startswith(("image_encoder.patch_embed", "mask_decoder.iou_token")) for k in state_dict):
         raise RuntimeError(
             f"Unsupported SAM / SAMRoads architecture in {os.path.basename(model_path)}. "
-            "Built-in loader supports Mask R-CNN, Faster R-CNN, RetinaNet, U-Net, Classic CNN, and YOLO (.pt); "
-            "custom Esri SAMRoads (.dlpk) graph-extraction packages require a custom SAMRoad runner."
+            "Built-in loader supports Mask R-CNN, Faster R-CNN, RetinaNet, SAMRoad, U-Net, Classic CNN, and YOLO (.pt)."
         )
 
     is_detection_checkpoint = (model_type in DETECTION_MODELS or model_type in INSTANCE_MODELS or has_roi_heads or has_retinanet_head or has_ssd_head)
@@ -4055,6 +4075,8 @@ async def predict_compat(data: Dict):
                 features.append(feat)
                 raw_count += 1
         else:
+            if model_type == "sam_road":
+                tile_size = int(getattr(model, "image_size", 512))
             stride, prob_sum, prob_weight = max(1, int(tile_size * 0.8)), np.zeros((H, W), dtype=np.float32), np.zeros((H, W), dtype=np.float32)
             ys, xs = list(range(0, max(H - tile_size, 0) + 1, stride)) or [0], list(range(0, max(W - tile_size, 0) + 1, stride)) or [0]
             if ys[-1] != max(H - tile_size, 0): ys.append(max(H - tile_size, 0))
@@ -4123,8 +4145,9 @@ async def predict_compat(data: Dict):
                             poly = unary_union([ShapelyPolygon(ring[0]) for ring in geom["coordinates"] if len(ring[0]) >= 3])
                         if not poly.is_valid:
                             poly = poly.buffer(0)
-                        # Only keep buildings whose centroid is strictly inside the AOI boundary
-                        if poly.is_empty or not poly.centroid.intersects(aoi_test_shape):
+                        # Only keep objects whose centroid is strictly inside the AOI boundary (continuous roads may intersect)
+                        in_aoi = poly.intersects(aoi_test_shape) if model_type == "sam_road" else poly.centroid.intersects(aoi_test_shape)
+                        if poly.is_empty or not in_aoi:
                             dropped += 1
                             continue
                         # Clip geometry strictly to AOI boundary so nothing protrudes outside

@@ -1498,10 +1498,19 @@ def import_dlpk(
             break
 
     if model_path is None:
+        # Prefer trained Lightning checkpoints over base encoder weights when Package EMD does not match
+        is_sam_roads = str(info.get("framework") or "").lower() == "samroads" or str(info.get("model_configuration") or "").lower() == "sam_roads_inference"
+        if is_sam_roads:
+            for path in extracted:
+                if path.lower().endswith(".ckpt") and ".torchscript" not in path.lower():
+                    model_path = path
+                    break
+
+    if model_path is None:
 
         for path in extracted:
 
-            if path.lower().endswith(".pth"):
+            if path.lower().endswith(".pth") and "sam_vit_" not in os.path.basename(path).lower():
                 model_path = path
                 break
 
@@ -1563,11 +1572,11 @@ def _loadable_checkpoint(
 
     if (
         isinstance(obj, dict)
-        and "model_state_dict" in obj
+        and ("model_state_dict" in obj or isinstance(obj.get("state_dict"), dict))
     ):
         return (
             model_path,
-            "Native Braein.ai checkpoint - loads directly.",
+            "PyTorch checkpoint - loads directly.",
         )
 
     if (
