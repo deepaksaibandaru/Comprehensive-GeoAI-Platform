@@ -6,6 +6,7 @@ import json
 import os
 import posixpath
 import re
+import time
 import zipfile
 from datetime import datetime, timezone
 
@@ -877,11 +878,41 @@ def export_dlpk(
             )
             contents.append("README.txt")
 
-        os.replace(temp_path, out_path)
+        replaced = False
+        last_perm_err = None
+        for delay in (0.15, 0.35, 0.75, 1.25):
+            try:
+                os.replace(temp_path, out_path)
+                replaced = True
+                break
+            except PermissionError as exc:
+                last_perm_err = exc
+                time.sleep(delay)
+
+        if not replaced:
+            base, ext = os.path.splitext(out_path)
+            fallback_path = f"{base}_{datetime.now().strftime('%Y%m%d_%H%M%S')}{ext}"
+            for delay in (0.15, 0.5):
+                try:
+                    os.replace(temp_path, fallback_path)
+                    out_path = fallback_path
+                    replaced = True
+                    warnings.append(
+                        f"Original {os.path.basename(base + ext)} was locked ({last_perm_err}); "
+                        f"saved as {os.path.basename(fallback_path)}."
+                    )
+                    break
+                except PermissionError:
+                    time.sleep(delay)
+            if not replaced and last_perm_err is not None:
+                raise last_perm_err
 
     except Exception:
         if os.path.exists(temp_path):
-            os.remove(temp_path)
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
         raise
 
     return {
