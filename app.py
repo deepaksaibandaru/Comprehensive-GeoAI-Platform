@@ -4102,14 +4102,68 @@ async def predict_compat(data: Dict):
             foreground_pixels = int(np.count_nonzero(mask_bool))
             foreground_ratio = float(foreground_pixels / max(H * W, 1))
             
+            west_s, east_s, south_s, north_s = float(bounds["west"]), float(bounds["east"]), float(bounds["south"]), float(bounds["north"])
+
+            def _contour_to_geo_ring(cnt, eps_px=1.2):
+                approx = cv2.approxPolyDP(cnt, eps_px, True)
+                ring = []
+                for pt in approx:
+                    arr = np.asarray(pt).reshape(-1)
+                    if arr.size < 2: continue
+                    px, py = float(arr[0]), float(arr[1])
+                    lon = west_s + (px / max(W, 1)) * (east_s - west_s)
+                    lat = north_s - (py / max(H, 1)) * (north_s - south_s)
+                    if -180 <= lon <= 180 and -90 <= lat <= 90:
+                        ring.append([round(lon, 7), round(lat, 7)])
+                if len(ring) >= 3 and ring[0] != ring[-1]:
+                    ring.append(ring[0])
+                return ring if len(ring) >= 4 else None
+
             n_components, component_labels, component_stats, _ = cv2.connectedComponentsWithStats(mask_bool.astype(np.uint8), connectivity=8)
             for component_id in range(1, n_components):
                 pixel_area = int(component_stats[component_id, cv2.CC_STAT_AREA])
                 if pixel_area < min_area: components_removed += 1; continue
-                component_mask = (component_labels == component_id).astype(np.uint8); contours, _ = cv2.findContours(component_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                component_mask = (component_labels == component_id).astype(np.uint8)
+                contours, hierarchy = cv2.findContours(component_mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
                 if not contours: continue
-                feat = _feature_from_polygon_contour(max(contours, key=cv2.contourArea), prob_map, bounds, W, H, prediction_label, area_geo_factor=(gsd * gsd if gsd else None), confidence=float(np.mean(prob_map[component_labels == component_id])), model_iou=training_state.best_map, min_area=0, simplify_tolerance=0.001)
-                if feat is not None: feat["properties"]["pixel_count"] = pixel_area; feat["properties"]["confidence"] = round(float(np.mean(prob_map[component_labels == component_id])), 4); features.append(feat); components_kept += 1
+                comp_conf = round(float(np.mean(prob_map[component_labels == component_id])), 4)
+                area_m2 = round(float(pixel_area * gsd * gsd), 2) if gsd else None
+                if hierarchy is not None and len(hierarchy) > 0:
+                    hier = hierarchy[0]
+                    for idx, cnt in enumerate(contours):
+                        if hier[idx][3] != -1:
+                            continue
+                        if cv2.contourArea(cnt) < max(1, min_area):
+                            continue
+                        outer_ring = _contour_to_geo_ring(cnt, eps_px=1.2)
+                        if not outer_ring:
+                            continue
+                        rings = [outer_ring]
+                        child_idx = int(hier[idx][2])
+                        while child_idx != -1:
+                            if cv2.contourArea(contours[child_idx]) >= 4.0:
+                                hole_ring = _contour_to_geo_ring(contours[child_idx], eps_px=1.2)
+                                if hole_ring:
+                                    rings.append(hole_ring)
+                            child_idx = int(hier[child_idx][0])
+                        features.append({
+                            "type": "Feature",
+                            "geometry": {"type": "Polygon", "coordinates": rings},
+                            "properties": {
+                                "class_name": prediction_label,
+                                "label": prediction_label,
+                                "confidence": comp_conf,
+                                "area": pixel_area,
+                                "area_px": pixel_area,
+                                "pixel_count": pixel_area,
+                                "area_m2": area_m2,
+                                "model_iou": float(training_state.best_map),
+                            }
+                        })
+                        components_kept += 1
+                else:
+                    feat = _feature_from_polygon_contour(max(contours, key=cv2.contourArea), prob_map, bounds, W, H, prediction_label, area_geo_factor=(gsd * gsd if gsd else None), confidence=comp_conf, model_iou=training_state.best_map, min_area=0, simplify_tolerance=0.001)
+                    if feat is not None: feat["properties"]["pixel_count"] = pixel_area; feat["properties"]["confidence"] = comp_conf; features.append(feat); components_kept += 1
 
         dropped = 0
         aoi_clip_shape = None
@@ -4241,7 +4295,12 @@ def _straighten_building_polygon(poly_wgs84, min_area_m2=2.0):
         return None
     if not poly_wgs84.is_valid:
         poly_wgs84 = poly_wgs84.buffer(0)
-    if poly_wgs84.is_empty:
+    if poly_wgs84.geom_type == "MultiPolygon":
+        non_empty = [g for g in poly_wgs84.geoms if not g.is_empty]
+        if not non_empty:
+            return None
+        poly_wgs84 = max(non_empty, key=lambda g: g.area)
+    if poly_wgs84.is_empty or poly_wgs84.geom_type != "Polygon":
         return None
 
     c = poly_wgs84.centroid
