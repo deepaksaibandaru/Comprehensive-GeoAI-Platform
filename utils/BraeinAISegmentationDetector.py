@@ -224,7 +224,7 @@ class BraeinAISegmentationDetector:
             "batch_size": 1,
             "tx": self.tytx,
             "ty": self.tytx,
-            "fixedTileSize": 1,
+            "fixedTileSize": 0,
             "inheritProperties": 2 | 4 | 8,
             "inputMask": True,
         }
@@ -235,13 +235,19 @@ class BraeinAISegmentationDetector:
     def getGeometryType(self):
         return GeometryType.Polygon
 
+    def _to_unit_rgb(self, img_chw):
+        raw = np.nan_to_num(img_chw[:3].astype(np.float32), nan=0.0, posinf=255.0, neginf=0.0)
+        if np.issubdtype(img_chw.dtype, np.floating) and float(np.max(raw)) <= 1.0:
+            return np.clip(raw, 0.0, 1.0)
+        return np.clip(raw / 255.0, 0.0, 1.0)
+
     def _run_tiled_inference(self, img_chw):
         """Run fixed-shape TorchScript inference over arbitrary (C, H, W) uint8/float image."""
         import torch
 
         _, H, W = img_chw.shape
         ts = int(self.tytx)
-        rgb = img_chw[:3].astype(np.float32) / 255.0
+        rgb = self._to_unit_rgb(img_chw)
         if rgb.shape[0] < 3:
             rgb = np.repeat(rgb[:1], 3, axis=0)
 
@@ -320,7 +326,7 @@ class BraeinAISegmentationDetector:
             raster_pixels[np.where(raster_mask == 0)] = 0
 
         empty = {"displayFieldName": "", "fields": [], "features": []}
-        if float(np.std(raster_pixels.astype(np.float32) / 255.0)) < 0.005:
+        if float(np.std(self._to_unit_rgb(raster_pixels))) < 0.005:
             return {"output_vectors": json.dumps(empty)}
 
         mc_probs, bin_prob = self._run_tiled_inference(raster_pixels)
@@ -396,3 +402,4 @@ class BraeinAISegmentationDetector:
 
 class BraeinAIImageClassifier(BraeinAISegmentationDetector):
     """Alias for ArcGIS Pro Classify Pixels Using Deep Learning."""
+
