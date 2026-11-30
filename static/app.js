@@ -1818,31 +1818,36 @@ function loadModel(path) {
         if (d.backbone) currentBackbone = d.backbone;
         if (d.mode) currentMode = d.mode;
 
-        if (d.tile_size) {
-            trainingZoom = undefined;
-            const tileInput = document.getElementById('tileSize');
-            if (tileInput) tileInput.value = d.tile_size;
-            const pTile = document.getElementById('predictTileSize');
-            if (pTile) pTile.value = d.tile_size;
-            if (typeof updatePredictTileSizeBadge === 'function') updatePredictTileSizeBadge();
-        }
-
-        const isDetector = d.model_type === 'mask_rcnn' || d.model_type === 'rcnn' || d.model_type === 'retinanet' || d.architecture === 'MaskRCNN' || d.architecture === 'FasterRCNN' || d.architecture === 'Mask_rcnn';
-        if (isDetector) {
-            const pThr = document.getElementById('predictThreshold');
-            const pVal = document.getElementById('predictThresholdVal');
-            if (pThr) pThr.value = '0.50';
-            if (pVal) pVal.textContent = '0.50';
-            const pNms = document.getElementById('predictNmsThreshold');
-            if (pNms) pNms.value = '0.10';
-            const pMax = document.getElementById('predictMaxSize');
-            if (pMax) pMax.value = '0';
-            const pMin = document.getElementById('predictMinSize');
-            if (pMin) pMin.value = '0';
-            const pTile = document.getElementById('predictTileSize');
-            if (pTile) {
-                pTile.value = (d.tile_size && d.tile_size > 0) ? String(d.tile_size) : '256';
+        const ppType = document.getElementById('postProcessType')?.value || 'buildings';
+        if (PREDICT_FEATURE_PRESETS[ppType]) {
+            applyPredictFeaturePreset(ppType);
+        } else {
+            if (d.tile_size) {
+                trainingZoom = undefined;
+                const tileInput = document.getElementById('tileSize');
+                if (tileInput) tileInput.value = d.tile_size;
+                const pTile = document.getElementById('predictTileSize');
+                if (pTile) pTile.value = d.tile_size;
                 if (typeof updatePredictTileSizeBadge === 'function') updatePredictTileSizeBadge();
+            }
+
+            const isDetector = d.model_type === 'mask_rcnn' || d.model_type === 'rcnn' || d.model_type === 'retinanet' || d.architecture === 'MaskRCNN' || d.architecture === 'FasterRCNN' || d.architecture === 'Mask_rcnn';
+            if (isDetector) {
+                const pThr = document.getElementById('predictThreshold');
+                const pVal = document.getElementById('predictThresholdVal');
+                if (pThr) pThr.value = '0.50';
+                if (pVal) pVal.textContent = '0.50';
+                const pNms = document.getElementById('predictNmsThreshold');
+                if (pNms) pNms.value = '0.10';
+                const pMax = document.getElementById('predictMaxSize');
+                if (pMax) pMax.value = '0';
+                const pMin = document.getElementById('predictMinSize');
+                if (pMin) pMin.value = '0';
+                const pTile = document.getElementById('predictTileSize');
+                if (pTile) {
+                    pTile.value = (d.tile_size && d.tile_size > 0) ? String(d.tile_size) : '256';
+                    if (typeof updatePredictTileSizeBadge === 'function') updatePredictTileSizeBadge();
+                }
             }
         }
 
@@ -2347,8 +2352,20 @@ function setPredictResolution(val) {
 function updatePredictResolutionBadge() {
     const input = document.getElementById('predictTargetResolution');
     const badge = document.getElementById('predictResZoomBadge');
-    if (!badge) return;
     const val = parseFloat(input?.value || '0');
+    [
+        { id: 'btnRes03', target: 0.3 },
+        { id: 'btnRes05', target: 0.5 },
+        { id: 'btnRes10', target: 1.0 },
+        { id: 'btnResAuto', target: 0 },
+    ].forEach(cfg => {
+        const btn = document.getElementById(cfg.id);
+        if (!btn) return;
+        const active = (cfg.target === 0) ? (val <= 0 || isNaN(val)) : (Math.abs(val - cfg.target) < 0.01);
+        btn.style.borderColor = active ? '#38bdf8' : '#334155';
+        btn.style.color = active ? '#38bdf8' : '#94a3b8';
+    });
+    if (!badge) return;
     if (val <= 0 || isNaN(val)) {
         badge.textContent = 'Auto (Current Map Zoom)';
         badge.style.color = '#94a3b8';
@@ -2471,13 +2488,44 @@ function _updatePredictMapWithGeojson(geojson, shpUrl) {
     if (typeof renderPredictResults === 'function') renderPredictResults(geojson, {});
 }
 
+const PREDICT_FEATURE_PRESETS = {
+    buildings:     { targetRes: 0.5, tileSize: 256, threshold: 0.50, nmsThreshold: 0.10, maxSize: 0, minSize: 0 },
+    storage_tanks: { targetRes: 0.5, tileSize: 256, threshold: 0.50, nmsThreshold: 0.10, maxSize: 0, minSize: 0 },
+    roads:         { targetRes: 1.0, tileSize: 512, threshold: 0.35, nmsThreshold: 0.10, maxSize: 0, minSize: 0 },
+};
+
+function applyPredictFeaturePreset(featureType) {
+    const preset = PREDICT_FEATURE_PRESETS[featureType];
+    if (!preset) return;
+    setPredictResolution(preset.targetRes);
+    setPredictTileSize(preset.tileSize);
+
+    const pThr = document.getElementById('predictThreshold');
+    const pVal = document.getElementById('predictThresholdVal');
+    const pDisp = document.getElementById('predictThresholdDisplay');
+    const thrStr = Number(preset.threshold).toFixed(2);
+    if (pThr) pThr.value = thrStr;
+    if (pVal) pVal.textContent = thrStr;
+    if (pDisp) pDisp.textContent = thrStr;
+
+    const pNms = document.getElementById('predictNmsThreshold');
+    if (pNms) pNms.value = Number(preset.nmsThreshold).toFixed(2);
+    const pMax = document.getElementById('predictMaxSize');
+    if (pMax) pMax.value = String(preset.maxSize);
+    const pMin = document.getElementById('predictMinSize');
+    if (pMin) pMin.value = String(preset.minSize);
+}
+
 function onPostProcessTypeChange() {
     const featureType = document.getElementById('postProcessType')?.value || 'none';
+    applyPredictFeaturePreset(featureType);
     const srcGeojson = originalPredictionGeojson || lastPredictionGeojson;
     const summaryEl = document.getElementById('postProcessSummary');
 
     if (!srcGeojson || !srcGeojson.features || srcGeojson.features.length === 0) {
-        if (summaryEl) summaryEl.innerHTML = `<span style="color:#94a3b8;">Selected: <b>${featureType}</b> (applies automatically after PREDICT).</span>`;
+        const preset = PREDICT_FEATURE_PRESETS[featureType];
+        const presetTxt = preset ? ` (Preset: ${preset.targetRes}m GSD, ${preset.tileSize}px tile, conf ${preset.threshold.toFixed(2)})` : '';
+        if (summaryEl) summaryEl.innerHTML = `<span style="color:#94a3b8;">Selected: <b>${featureType}</b>${presetTxt}.</span>`;
         return;
     }
 
