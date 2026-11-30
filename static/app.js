@@ -1550,7 +1550,7 @@ function runOverfitTest() { if (!currentProjectId) { addLog('warning','Select a 
 
 function normalizeModelPath(value) { return value ? String(value).trim().replace(/\\/g, '/') : ''; }
 
-function loadModels() {
+function loadModels(forceRefresh = false) {
     return fetch('/api/models/all', {cache: 'no-store'}).then(r => {
         if (!r.ok) throw new Error('Models list HTTP ' + r.status);
         return r.json();
@@ -1598,16 +1598,13 @@ function loadModels() {
         }
 
         const list = document.getElementById('yourModelsList');
-        if (list) {
-            if (document.activeElement && list.contains(document.activeElement)) {
-                return;
-            }
+        const activeTag = document.activeElement ? document.activeElement.tagName : '';
+        const holdForInput = !forceRefresh && list && document.activeElement && list.contains(document.activeElement) && (activeTag === 'SELECT' || activeTag === 'INPUT' || activeTag === 'TEXTAREA');
+        if (list && !holdForInput) {
             const modelsSignature = availableModels.map(m => `${m.key}_${m.filepath}_${m.best_iou}_${normalizeModelPath(m.filepath) === normalizeModelPath(loadedModelPath)}`).join('|');
-            if (list.dataset.signature === modelsSignature && list.children.length > 0) {
-                return;
-            }
-            list.dataset.signature = modelsSignature;
-            list.innerHTML = '';
+            if (forceRefresh || list.dataset.signature !== modelsSignature || list.children.length === 0) {
+                list.dataset.signature = modelsSignature;
+                list.innerHTML = '';
             if (availableModels.length === 0) {
                 list.innerHTML = '<div style="grid-column:1/-1;text-align:center;padding:40px;color:#64748b;">No trained models yet</div>';
             } else {
@@ -1672,6 +1669,7 @@ function loadModels() {
                             </div>
                         </div>`;
                 });
+            }
             }
         }
         const n = availableModels.length;
@@ -1967,6 +1965,10 @@ function downloadModel(path) { if (!path) return; const name = String(path).spli
 function deleteModel(path) {
     if (!path || !confirm('Delete model?')) return;
     const normPath = normalizeModelPath(path);
+    const list = document.getElementById('yourModelsList');
+    if (document.activeElement && list && list.contains(document.activeElement)) {
+        try { document.activeElement.blur(); } catch(e) {}
+    }
     fetch('/api/models/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1974,7 +1976,11 @@ function deleteModel(path) {
     })
     .then(async r => {
         const d = await r.json().catch(() => ({}));
-        if (!r.ok || !d.success) throw new Error(d.error || d.detail || (`HTTP ${r.status}`));
+        if (!r.ok || !d.success) {
+            const err = new Error(d.error || d.detail || (`HTTP ${r.status}`));
+            err.status = r.status;
+            throw err;
+        }
         return d;
     })
     .then(() => {
@@ -1982,13 +1988,18 @@ function deleteModel(path) {
             loadedModelPath = null;
             trainingStats.isModelLoaded = false;
         }
-        const list = document.getElementById('yourModelsList');
         if (list) list.dataset.signature = '';
         addLog('success', `Deleted model: ${normPath.split('/').pop()}`);
-        loadModels();
+        loadModels(true);
     })
     .catch(e => {
         console.error('deleteModel error:', e);
+        if (e.status === 404) {
+            if (list) list.dataset.signature = '';
+            loadModels(true);
+            addLog('warning', 'Model file was already deleted on disk — refreshed list.');
+            return;
+        }
         addLog('error', 'Failed to delete model: ' + e.message);
         alert('Could not delete model: ' + e.message);
     });
