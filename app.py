@@ -614,25 +614,58 @@ def load_checkpoint(model_path, device, requested_num_classes=None):
         dlpk_mtime = os.path.getmtime(model_path) if os.path.exists(model_path) else 0
         needs_import = True
         if os.path.isdir(extract_dir):
-            pths = [os.path.join(extract_dir, f) for f in os.listdir(extract_dir) if f.lower().endswith(".pth")]
-            emds = [os.path.join(extract_dir, f) for f in os.listdir(extract_dir) if f.lower().endswith(".emd")]
-            if pths and emds:
-                if all(os.path.getmtime(p) >= dlpk_mtime for p in pths) and all(os.path.getmtime(e) >= dlpk_mtime for e in emds):
-                    model_path = pths[0]
+            ckpts = [
+                os.path.join(extract_dir, f)
+                for f in sorted(os.listdir(extract_dir), key=str.casefold)
+                if f.lower().endswith((".pth", ".pt", ".ckpt")) and ".torchscript" not in f.lower()
+            ]
+            emds = [
+                os.path.join(extract_dir, f)
+                for f in sorted(os.listdir(extract_dir), key=str.casefold)
+                if f.lower().endswith(".emd")
+            ]
+            if ckpts and emds:
+                if all(os.path.getmtime(p) >= dlpk_mtime for p in ckpts) and all(os.path.getmtime(e) >= dlpk_mtime for e in emds):
+                    preferred = None
+                    try:
+                        with open(emds[0], "r", encoding="utf-8-sig") as eh:
+                            edata = json.load(eh)
+                        mfile = os.path.basename(str((edata or {}).get("ModelFile") or (edata or {}).get("model_file") or "").replace("\\", "/"))
+                        for cpath in ckpts:
+                            if os.path.basename(cpath) == mfile:
+                                preferred = cpath
+                                break
+                    except Exception:
+                        pass
+                    if not preferred:
+                        preferred = next((c for c in ckpts if c.lower().endswith("_from_dlpk.pth")), ckpts[0])
+                    model_path = preferred
                     needs_import = False
         if needs_import:
-            res = dlpk.import_dlpk(model_path, depcfg.DLPK_IMPORT_DIR)
-            model_path = res["model_path"]
+            res = dlpk.import_dlpk(
+                model_path,
+                depcfg.DLPK_IMPORT_DIR,
+                extract_inference_function=depcfg.DLPK_EXTRACT_INFERENCE_FUNCTION,
+                max_extract_bytes=depcfg.DLPK_MAX_EXTRACT_BYTES,
+                max_members=10000,
+            )
+            model_path = res.get("loadable_checkpoint") or res["model_path"]
     
     try: 
         ckpt = safe_torch_load(model_path, map_location="cpu", context="load_checkpoint")
     except Exception: 
         ckpt = None
-        
-    if not isinstance(ckpt, dict) or "model_state_dict" not in ckpt:
-        if isinstance(ckpt, dict) and any(isinstance(v, torch.Tensor) for v in ckpt.values()):
+
+    if isinstance(ckpt, dict) and "model_state_dict" not in ckpt:
+        if isinstance(ckpt.get("state_dict"), dict):
+            ckpt = {**ckpt, "model_state_dict": ckpt["state_dict"]}
+        elif isinstance(ckpt.get("model"), dict) and ckpt["model"]:
+            ckpt = {**ckpt, "model_state_dict": ckpt["model"]}
+        elif any(isinstance(v, torch.Tensor) for v in ckpt.values()):
             ckpt = {"model_state_dict": ckpt}
-        elif str(model_path).lower().endswith(".pt"):
+
+    if not isinstance(ckpt, dict) or "model_state_dict" not in ckpt:
+        if str(model_path).lower().endswith(".pt"):
             try:
                 YOLO = depcfg.require_yolo()
                 yolo_model = YOLO(model_path)
@@ -690,6 +723,13 @@ def load_checkpoint(model_path, device, requested_num_classes=None):
     # NEW: Detect Esri RetinaNet / SSD structure based on the head keys
     has_retinanet_head = any("head.classification_head" in k for k in state_dict.keys())
     has_ssd_head = any("head.regression_head" in k for k in state_dict.keys()) and not has_retinanet_head
+
+    if any(k.startswith(("image_encoder.patch_embed", "mask_decoder.iou_token")) for k in state_dict):
+        raise RuntimeError(
+            f"Unsupported SAM / SAMRoads architecture in {os.path.basename(model_path)}. "
+            "Built-in loader supports Mask R-CNN, Faster R-CNN, RetinaNet, U-Net, Classic CNN, and YOLO (.pt); "
+            "custom Esri SAMRoads (.dlpk) graph-extraction packages require a custom SAMRoad runner."
+        )
 
     is_detection_checkpoint = (model_type in DETECTION_MODELS or model_type in INSTANCE_MODELS or has_roi_heads or has_retinanet_head or has_ssd_head)
 
@@ -749,13 +789,28 @@ def load_checkpoint(model_path, device, requested_num_classes=None):
                     meta["num_classes"] = ckpt_num_classes
                     print(f"[retinanet] inferred num_classes={ckpt_num_classes} from checkpoint head")
 
-            model_backbone = BackboneWithFPN(
-                backbone=resnet_body,
-                return_layers={"layer1": "0", "layer2": "1", "layer3": "2"},
-                in_channels_list=[256, 512, 1024],
-                out_channels=256,
-                extra_blocks=LastLevelP6P7(256, 256),
-            )
+            inner0 = state_dict.get("backbone.fpn.inner_blocks.0.weight")
+            if inner0 is None:
+                inner0 = state_dict.get("backbone.fpn.inner_blocks.0.0.weight")
+            use_c3_c5 = (inner0 is not None and inner0.ndim >= 2 and int(inner0.shape[1]) == 512)
+            p6_w = state_dict.get("backbone.fpn.extra_blocks.p6.weight")
+            p6_in = int(p6_w.shape[1]) if (p6_w is not None and p6_w.ndim >= 2) else 256
+            if use_c3_c5:
+                model_backbone = BackboneWithFPN(
+                    backbone=resnet_body,
+                    return_layers={"layer2": "0", "layer3": "1", "layer4": "2"},
+                    in_channels_list=[512, 1024, 2048],
+                    out_channels=256,
+                    extra_blocks=LastLevelP6P7(p6_in, 256),
+                )
+            else:
+                model_backbone = BackboneWithFPN(
+                    backbone=resnet_body,
+                    return_layers={"layer1": "0", "layer2": "1", "layer3": "2"},
+                    in_channels_list=[256, 512, 1024],
+                    out_channels=256,
+                    extra_blocks=LastLevelP6P7(256, 256),
+                )
 
             anchor_generator = AnchorGenerator(
                 sizes=((32, 40, 48), (64, 80, 96), (128, 160, 192), (256, 320, 384), (512, 640, 768)),
@@ -770,7 +825,7 @@ def load_checkpoint(model_path, device, requested_num_classes=None):
                 max_size=meta.get("tile_size", 224) * 2,
             )
             model.to(device)
-            model.load_state_dict(state_dict, strict=True)
+            model.load_state_dict(state_dict, strict=use_c3_c5)
             model.eval()
             return model, meta
 
@@ -793,6 +848,13 @@ def load_checkpoint(model_path, device, requested_num_classes=None):
             model = build_model(mode=meta["mode"], num_classes=meta["num_classes"], backbone=meta["backbone"], pretrained=False, model_type="classic_cnn", tile_size=meta["tile_size"], dropout=0.0, real_detector=False)
             meta["architecture"] = meta.get("architecture") or getattr(model, "geoai_architecture", type(model).__name__)
         else:
+            has_unet_conv = any("double_conv." in k for k in state_dict)
+            if not has_unet_conv:
+                sample_keys = ", ".join(list(state_dict.keys())[:4])
+                raise RuntimeError(
+                    f"Unsupported model architecture in {os.path.basename(model_path)} (keys: {sample_keys}). "
+                    "Supported checkpoints: Mask R-CNN, Faster R-CNN, RetinaNet, U-Net / BinaryUNet, Classic CNN, and YOLO (.pt)."
+                )
             detected = infer_unet_arch_from_state_dict(state_dict)
             architecture_text = str(meta.get("architecture") or "").lower()
             config = meta.get("model_config") or {}
@@ -809,14 +871,25 @@ def load_checkpoint(model_path, device, requested_num_classes=None):
             if not meta.get("architecture"): meta["architecture"] = "BinaryUNet64" if is_small and meta["mode"] == "binary" else "UNet64" if is_small else "BinaryUNet" if meta["mode"] == "binary" else "UNet"
             model = build_model(mode=meta["mode"], num_classes=meta["num_classes"], backbone=meta["backbone"], pretrained=False, fuse_at=meta["fuse_at"], support_weight=meta["support_weight"], bias_init=None, model_type=model_type, tile_size=effective_tile, real_detector=False, base_channels=base_channels, num_levels=num_levels)
             
-    # NEW: Only use strict=True if the classes match exactly
+    # Align wrapper prefix ("model.", "module.", "learn.model.") only when it improves key match
     is_strict = (requested_num_classes is None or requested_num_classes == int(ckpt.get("num_classes", 2)))
-    
-    # Strip common foreign prefixes if present
-    for prefix in ("model.", "module.", "learn.model."):
-        if all(k.startswith(prefix) for k in state_dict):
-            state_dict = {k[len(prefix):]: v for k, v in state_dict.items()}
-            break
+    model_keys = set(model.state_dict().keys())
+    if not (set(state_dict.keys()) & model_keys):
+        for prefix in ("model.", "module.", "learn.model.", "net."):
+            if all(k.startswith(prefix) for k in state_dict):
+                stripped = {k[len(prefix):]: v for k, v in state_dict.items()}
+                if set(stripped.keys()) & model_keys:
+                    state_dict = stripped
+                    break
+                prefixed = {"model." + k[len(prefix):]: v for k, v in state_dict.items()}
+                if set(prefixed.keys()) & model_keys:
+                    state_dict = prefixed
+                    break
+        else:
+            if any(k.startswith("model.") for k in model_keys) and not any(k.startswith("model.") for k in state_dict):
+                prefixed = {"model." + k: v for k, v in state_dict.items()}
+                if set(prefixed.keys()) & model_keys:
+                    state_dict = prefixed
 
     if not is_strict:
         model_state = model.state_dict()
