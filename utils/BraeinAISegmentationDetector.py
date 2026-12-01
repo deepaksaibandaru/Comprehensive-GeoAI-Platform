@@ -69,6 +69,16 @@ def _rdp_simplify(points, epsilon=1.2):
 def _extract_polygon_rings(mask_u8, epsilon=1.2, min_area=8.0):
     """Extract list of polygon ring-lists (outer ring + optional holes) from binary uint8 mask."""
     polygons = []
+    h_mask, w_mask = mask_u8.shape[:2]
+
+    def _snap_pts(arr_pts):
+        pts = []
+        for pt in arr_pts:
+            px = float(w_mask) if float(pt[0][0]) >= (w_mask - 1) else float(pt[0][0])
+            py = float(h_mask) if float(pt[0][1]) >= (h_mask - 1) else float(pt[0][1])
+            pts.append([px, py])
+        return pts
+
     try:
         import cv2
         n_comp, comp_labels, comp_stats, _ = cv2.connectedComponentsWithStats(mask_u8, connectivity=8)
@@ -85,7 +95,7 @@ def _extract_polygon_rings(mask_u8, epsilon=1.2, min_area=8.0):
                     if hier[idx][3] != -1 or cv2.contourArea(cnt) < min_area:
                         continue
                     approx = cv2.approxPolyDP(cnt, epsilon, True)
-                    outer = [[float(pt[0][0]), float(pt[0][1])] for pt in approx]
+                    outer = _snap_pts(approx)
                     if len(outer) < 3:
                         continue
                     if outer[0] != outer[-1]:
@@ -95,7 +105,7 @@ def _extract_polygon_rings(mask_u8, epsilon=1.2, min_area=8.0):
                     while child != -1:
                         if cv2.contourArea(contours[child]) >= 4.0:
                             c_app = cv2.approxPolyDP(contours[child], epsilon, True)
-                            hole = [[float(pt[0][0]), float(pt[0][1])] for pt in c_app]
+                            hole = _snap_pts(c_app)
                             if len(hole) >= 3:
                                 if hole[0] != hole[-1]:
                                     hole.append(hole[0])
@@ -105,7 +115,7 @@ def _extract_polygon_rings(mask_u8, epsilon=1.2, min_area=8.0):
             else:
                 cnt = max(contours, key=cv2.contourArea)
                 approx = cv2.approxPolyDP(cnt, epsilon, True)
-                outer = [[float(pt[0][0]), float(pt[0][1])] for pt in approx]
+                outer = _snap_pts(approx)
                 if len(outer) >= 3:
                     if outer[0] != outer[-1]:
                         outer.append(outer[0])
@@ -143,7 +153,7 @@ class BraeinAISegmentationDetector:
         self.max_size_m = 0.0
         self.padding = 0
         self.tytx = 256
-        self.block_tile = 512
+        self.block_tile = 1024
         self.mode = "binary"
 
     def initialize(self, model=None, model_as_file=True, **kwargs):
@@ -176,7 +186,7 @@ class BraeinAISegmentationDetector:
             self.device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
         self.tytx = int(self.json_info.get("ImageHeight", 256) or 256)
-        self.block_tile = max(self.tytx, int(self.json_info.get("ArcGISBlockSize", 512) or 512))
+        self.block_tile = max(self.tytx, int(self.json_info.get("ArcGISBlockSize", 1024) or 1024))
         self.padding = int(self.json_info.get("Padding", 0) or 0)
         self.score_threshold = float(self.json_info.get("score_threshold", 0.50))
         self.min_size_m = float(self.json_info.get("min_size_m", 0.0))
@@ -270,31 +280,52 @@ class BraeinAISegmentationDetector:
         prob_sum = np.zeros((H, W), dtype=np.float32)
         weight = np.zeros((H, W), dtype=np.float32)
 
+        windows = []
+        for y in ys:
+            for x in xs:
+                x2, y2 = min(x + ts, W), min(y + ts, H)
+                tw, th = x2 - x, y2 - y
+                patch = rgb[:, y:y2, x:x2]
+                if th != ts or tw != ts:
+                    patch = np.pad(patch, ((0, 0), (0, ts - th), (0, ts - tw)), mode="edge")
+                windows.append((x, y, x2, y2, tw, th, patch))
+
+        infer_bs = 8 if (self.device is not None and self.device.type == "cuda") else 2
+
+        def _forward_batch(batch_items):
+            arr = np.stack([w[6] for w in batch_items], axis=0)
+            inp = torch.from_numpy(np.ascontiguousarray(arr)).to(self.device)
+            out = self.model(inp)
+            return out[0] if isinstance(out, (tuple, list)) else out
+
         with torch.inference_mode():
-            for y in ys:
-                for x in xs:
-                    x2, y2 = min(x + ts, W), min(y + ts, H)
-                    tw, th = x2 - x, y2 - y
-                    patch = rgb[:, y:y2, x:x2]
-                    if th != ts or tw != ts:
-                        patch = np.pad(patch, ((0, 0), (0, ts - th), (0, ts - tw)), mode="edge")
-                    inp = torch.from_numpy(np.ascontiguousarray(patch)).unsqueeze(0).to(self.device)
-                    out = self.model(inp)
-                    if isinstance(out, (tuple, list)):
-                        out = out[0]
-                    if self.mode != "binary" and out.ndim == 4 and out.shape[1] > 2:
-                        c_out = int(out.shape[1])
-                        if mc_sum is None:
-                            mc_sum = np.zeros((c_out, H, W), dtype=np.float32)
-                        tp = torch.softmax(out, dim=1)[0, :, :th, :tw].float().cpu().numpy()
-                        mc_sum[:, y:y2, x:x2] += tp
+            idx = 0
+            while idx < len(windows):
+                chunk = windows[idx:idx + infer_bs]
+                try:
+                    out = _forward_batch(chunk)
+                except RuntimeError:
+                    infer_bs = 1
+                    chunk = windows[idx:idx + 1]
+                    out = _forward_batch(chunk)
+
+                if self.mode != "binary" and out.ndim == 4 and out.shape[1] > 2:
+                    c_out = int(out.shape[1])
+                    if mc_sum is None:
+                        mc_sum = np.zeros((c_out, H, W), dtype=np.float32)
+                    tp_batch = torch.softmax(out, dim=1).float().cpu().numpy()
+                    for b_i, (x, y, x2, y2, tw, th, _) in enumerate(chunk):
+                        mc_sum[:, y:y2, x:x2] += tp_batch[b_i, :, :th, :tw]
+                        weight[y:y2, x:x2] += 1.0
+                else:
+                    if out.ndim == 4 and out.shape[1] > 1:
+                        tp_batch = torch.softmax(out, dim=1)[:, 1].float().cpu().numpy()
                     else:
-                        if out.ndim == 4 and out.shape[1] > 1:
-                            tp = torch.softmax(out, dim=1)[0, 1, :th, :tw].float().cpu().numpy()
-                        else:
-                            tp = torch.sigmoid(out)[0, 0, :th, :tw].float().cpu().numpy()
-                        prob_sum[y:y2, x:x2] += tp
-                    weight[y:y2, x:x2] += 1.0
+                        tp_batch = torch.sigmoid(out)[:, 0].float().cpu().numpy()
+                    for b_i, (x, y, x2, y2, tw, th, _) in enumerate(chunk):
+                        prob_sum[y:y2, x:x2] += tp_batch[b_i, :th, :tw]
+                        weight[y:y2, x:x2] += 1.0
+                idx += len(chunk)
 
         if mc_sum is not None:
             probs = mc_sum / np.maximum(weight[None, :, :], 1e-6)
