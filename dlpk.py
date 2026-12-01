@@ -258,7 +258,18 @@ def _inference_function_for(kind, model_type=""):
             True,
         )
 
-    if kind in ("detection", "classification", "instance_segmentation"):
+    if kind == "detection":
+        det_script_path = os.path.join(os.path.dirname(__file__), "utils", "BraeinAIObjectDetector.py")
+        if os.path.exists(det_script_path):
+            with open(det_script_path, "r", encoding="utf-8") as f:
+                return ("BraeinAIObjectDetector.py", f.read(), True)
+        return (
+            "BraeinAIObjectDetector.py",
+            INFERENCE_FUNCTION_FEATURES,
+            True,
+        )
+
+    if kind in ("classification", "instance_segmentation"):
         return (
             "BraeinAIObjectDetector.py",
             INFERENCE_FUNCTION_FEATURES,
@@ -594,15 +605,18 @@ def build_emd(
             model_config = "_maskrcnn_inferencing"
 
     else:
-        framework = "arcgis.learn.models._inferencing"
-        model_config = "_fasterrcnn_inferencing"
-
         if not inference_function:
             inference_function = "BraeinAIObjectDetector.py"
+        if inference_function == "BraeinAIObjectDetector.py" and kind == "detection":
+            framework = "BraeinAIObjectDetector"
+            model_config = "BraeinAIObjectDetector"
+        else:
+            framework = "arcgis.learn.models._inferencing"
+            model_config = "_fasterrcnn_inferencing"
 
     model_params = {
         "mode": mode,
-        "backbone": "resnet50" if is_instance_or_det else meta.get("backbone", "unet"),
+        "backbone": meta.get("backbone") or ("resnet50" if is_instance_or_det else "unet"),
         "backend": "pytorch",
         "pointrend": False,
         "num_classes": len(esri_classes),
