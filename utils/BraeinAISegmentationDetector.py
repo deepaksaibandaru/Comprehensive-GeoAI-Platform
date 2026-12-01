@@ -143,6 +143,7 @@ class BraeinAISegmentationDetector:
         self.max_size_m = 0.0
         self.padding = 0
         self.tytx = 256
+        self.block_tile = 512
         self.mode = "binary"
 
     def initialize(self, model=None, model_as_file=True, **kwargs):
@@ -175,6 +176,7 @@ class BraeinAISegmentationDetector:
             self.device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
         self.tytx = int(self.json_info.get("ImageHeight", 256) or 256)
+        self.block_tile = max(self.tytx, int(self.json_info.get("ArcGISBlockSize", 512) or 512))
         self.padding = int(self.json_info.get("Padding", 0) or 0)
         self.score_threshold = float(self.json_info.get("score_threshold", 0.50))
         self.min_size_m = float(self.json_info.get("min_size_m", 0.0))
@@ -214,16 +216,16 @@ class BraeinAISegmentationDetector:
         if "padding" in scalars:
             self.padding = max(0, int(scalars["padding"]))
         if "tile_size" in scalars:
-            self.tytx = int(scalars["tile_size"])
+            self.block_tile = max(self.tytx, int(scalars["tile_size"]))
         elif "tx" in scalars:
-            self.tytx = int(scalars["tx"])
+            self.block_tile = max(self.tytx, int(scalars["tx"]))
 
         return {
             "extractBands": self.json_info.get("ExtractBands", [0, 1, 2]),
             "padding": self.padding,
             "batch_size": 1,
-            "tx": self.tytx,
-            "ty": self.tytx,
+            "tx": self.block_tile,
+            "ty": self.block_tile,
             "fixedTileSize": 0,
             "inheritProperties": 2 | 4 | 8,
             "inputMask": True,

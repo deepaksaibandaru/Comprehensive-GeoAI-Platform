@@ -640,7 +640,7 @@ def build_emd(
             "%s trained in Braein.ai."
             % (meta.get("architecture") or model_type_raw)
         ),
-        "Padding": 56 if (is_instance_or_det or mt_norm == "mask_rcnn") else 32,
+        "Padding": 56 if (is_instance_or_det or mt_norm == "mask_rcnn") else 64,
         "BatchSize": 1,
     }
 
