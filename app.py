@@ -4175,7 +4175,8 @@ async def predict_compat(data: Dict):
         else:
             if model_type == "sam_road":
                 tile_size = int(meta.get("tile_size") or meta.get("target_size") or getattr(model, "image_size", 512))
-            stride, prob_sum, prob_weight = max(1, int(tile_size * 0.8)), np.zeros((H, W), dtype=np.float32), np.zeros((H, W), dtype=np.float32)
+            stride_frac = 0.5 if model_type == "sam_road" else 0.8
+            stride, prob_sum, prob_weight = max(1, int(tile_size * stride_frac)), np.zeros((H, W), dtype=np.float32), np.zeros((H, W), dtype=np.float32)
             mc_prob_sum = None
             num_out_channels = 1 if mode == "binary" else int(meta.get("num_classes") or len(model_class_names) or 2)
             is_multiclass_seg = (mode != "binary") and (num_out_channels > 2)
