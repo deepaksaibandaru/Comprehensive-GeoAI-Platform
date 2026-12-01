@@ -733,6 +733,9 @@ def load_checkpoint(model_path, device, requested_num_classes=None):
         from models.sam_road import SAMRoadPredictor
         model = SAMRoadPredictor.from_state_dict(state_dict)
         saved_tile = int(meta.get("tile_size") or meta.get("target_size") or model.image_size)
+        has_braein_emd = isinstance((emd_meta or {}).get("BraeinAI"), dict)
+        if (emd_meta and not has_braein_emd and saved_tile > int(model.image_size)) or saved_tile > 1024 or saved_tile <= 0:
+            saved_tile = int(model.image_size)
         meta.update({
             "model_type": "sam_road",
             "architecture": "SAMRoad",
@@ -2785,6 +2788,9 @@ def _emd_to_model_meta(emd_data, filename):
         default_tile = 512
     else:
         default_type, default_arch, default_backbone, default_mode, default_tile = "mask_rcnn", emd_data.get("ModelConfiguration", "MaskRCNN"), params.get("backbone", "resnet50"), params.get("mode", "binary"), 256
+    emd_tile = int(b_info.get("TileSize") or emd_data.get("ImageHeight", default_tile) or default_tile)
+    if is_sam_roads and not b_info and emd_tile > default_tile:
+        emd_tile = default_tile
     return {
         "model_name": b_info.get("ModelName") or os.path.splitext(filename)[0],
         "model_type": b_info.get("ModelTypeBraein", default_type),
@@ -2793,7 +2799,7 @@ def _emd_to_model_meta(emd_data, filename):
         "mode": b_info.get("Mode", default_mode),
         "epoch": b_info.get("Epoch", 0),
         "best_iou": float(b_info.get("BestIoU", 0.0) or 0.0),
-        "tile_size": int(emd_data.get("ImageHeight", default_tile)),
+        "tile_size": emd_tile,
         "class_names": cls_names,
         "is_dlpk": True,
         "extra_info": b_info,
@@ -4174,7 +4180,14 @@ async def predict_compat(data: Dict):
                 raw_count += 1
         else:
             if model_type == "sam_road":
-                tile_size = int(meta.get("tile_size") or meta.get("target_size") or getattr(model, "image_size", 512))
+                native_tile = int(meta.get("tile_size") or meta.get("target_size") or getattr(model, "image_size", 512))
+                if native_tile > 1024 or native_tile <= 0:
+                    native_tile = int(getattr(model, "image_size", 512) or 512)
+                try:
+                    req_tile_int = int(data.get("tile_size")) if data.get("tile_size") is not None else 0
+                except (TypeError, ValueError):
+                    req_tile_int = 0
+                tile_size = req_tile_int if (128 <= req_tile_int <= 512 and (req_tile_int % 16) == 0) else native_tile
             stride_frac = 0.5 if model_type == "sam_road" else 0.8
             stride, prob_sum, prob_weight = max(1, int(tile_size * stride_frac)), np.zeros((H, W), dtype=np.float32), np.zeros((H, W), dtype=np.float32)
             mc_prob_sum = None

@@ -2568,7 +2568,7 @@ function _updatePredictMapWithGeojson(geojson, shpUrl) {
 const PREDICT_FEATURE_PRESETS = {
     buildings:     { targetRes: 0.5, tileSize: 256, threshold: 0.50, nmsThreshold: 0.10, maxSize: 0, minSize: 0 },
     storage_tanks: { targetRes: 0.5, tileSize: 256, threshold: 0.50, nmsThreshold: 0.10, maxSize: 0, minSize: 0 },
-    roads:         { targetRes: 0.5, tileSize: 512, threshold: 0.50, nmsThreshold: 0.10, maxSize: 0, minSize: 0 },
+    roads:         { targetRes: 1.0, tileSize: 512, threshold: 0.35, nmsThreshold: 0.10, maxSize: 0, minSize: 0 },
 };
 
 function updateRoadCenterlinesVisibility(featureType) {
