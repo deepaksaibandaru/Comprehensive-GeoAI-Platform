@@ -748,7 +748,6 @@
                                     <button class="btn btn-success btn-sm" onclick="exportGeoJSON()" style="flex:1;"><i class="fas fa-file-code"></i> GeoJSON</button>
                                     <button class="btn btn-info btn-sm" onclick="exportShapefile()" style="flex:1;"><i class="fas fa-file-shape"></i> Shapefile</button>
                                 </div>
-                                <button class="btn btn-secondary btn-sm" onclick="downloadShapefile()" id="predictShpBtn" style="display:none;margin-top:6px;width:100%;">📥 Download SHP</button>
                             </div>
                             <div class="log-console">
                                 <div class="log-header"><span>📋 Predict Log</span></div>
@@ -887,7 +886,7 @@
         </div>
     </div>
 
-    <script src="/static/app.js?v=geoai-bahrain-view-20261130-v16"></script>
+    <script src="/static/app.js?v=geoai-roads-bundle-20261202-v17"></script>
     <script>
     // Direct global definition for shapefile upload & AOI management (bypasses browser caching)
     window.handlePredictShpUpload = function(event) {

@@ -1842,6 +1842,8 @@ function loadModel(path) {
         if (isMultiClassLandCover && ppSelect) {
             ppSelect.value = 'none';
             if (typeof updateRoadCenterlinesVisibility === 'function') updateRoadCenterlinesVisibility('none');
+        } else if ((d.model_type === 'sam_road' || (currentLabel || '').toLowerCase() === 'road') && ppSelect) {
+            ppSelect.value = 'roads';
         }
         const ppType = ppSelect?.value || 'buildings';
         if (PREDICT_FEATURE_PRESETS[ppType]) {
@@ -1887,7 +1889,6 @@ function loadModel(path) {
         const modelSummary = `${displayName} | ${d.model_type || 'model'}${loadedClasses.length ? ' | classes: ' + loadedClasses.join(', ') : ''}`;
         if (es) { es.textContent = '✅ Loaded: ' + modelSummary; es.style.color = '#34d399'; } if (ps) { ps.textContent = '✅ Loaded: ' + modelSummary; ps.style.color = '#34d399'; }
         const ep = document.getElementById('evalModelPath'); if (ep) ep.textContent = loadedModelPath.split('/').pop();
-        const btn = document.getElementById('predictShpBtn'); if (btn) btn.style.display = 'inline-flex';
         updateStatusBadge('completed');
         const extraInfoPanel = document.getElementById('modelExtraInfo');
         if (extraInfoPanel) {
@@ -2272,8 +2273,6 @@ function handlePredictionResponse(d, predictionStartedAt, ps) {
     lastPredictionCoveragePct = Number.isFinite(Number(d.coverage_pct)) ? Number(d.coverage_pct) : (Number.isFinite(Number(diagRatio)) ? Number(diagRatio) * 100 : 0);
     lastPredictionCoverageMeta = { coverage_pct: lastPredictionCoveragePct, covered_area_m2: Number(d.covered_area_m2 || 0), aoi_area_m2: Number(d.aoi_area_m2 || 0) };
     const summaryEl = document.getElementById('postProcessSummary'); if (summaryEl) summaryEl.innerHTML = '';
-    const shpBtn = document.getElementById('predictShpBtn');
-    if (shpBtn) { shpBtn.style.display = lastPredictionShp ? 'block' : 'none'; }
     const count = d.geojson ? d.geojson.features.length : 0;
     const featureType = document.getElementById('postProcessType')?.value || 'none';
     updatePredictMetricDisplay(count, { updateStatus: true });
@@ -2559,7 +2558,6 @@ function _updatePredictMapWithGeojson(geojson, shpUrl) {
     lastPredictionShp = shpUrl || null;
 
     updatePredictMetricDisplay(count, { updateStatus: false });
-    const shpBtn = document.getElementById('predictShpBtn'); if (shpBtn) shpBtn.style.display = lastPredictionShp ? 'block' : 'none';
 
     if (mapPredict) {
         if (predictResultLayer) { mapPredict.removeLayer(predictResultLayer); predictResultLayer = null; }
