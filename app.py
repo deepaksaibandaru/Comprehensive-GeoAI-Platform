@@ -4787,6 +4787,149 @@ async def api_postprocess_road_centerlines(data: Dict):
         return JSONResponse({"success": False, "error": str(e)}, status_code=500)
 
 
+def _sanitize_export_properties(props):
+    cleaned = {}
+    for k, v in (props or {}).items():
+        if k == "bbox" or isinstance(v, (list, dict)):
+            continue
+        cleaned[k] = v
+    return cleaned
+
+
+def _write_features_to_shapefile(features, out_dir, shp_base, allowed_geom_types=("Polygon", "MultiPolygon")):
+    from shapely.geometry import shape as to_shape
+    os.makedirs(out_dir, exist_ok=True)
+    geoms, records = [], []
+    for feat in (features or []):
+        g = feat.get("geometry")
+        if not g:
+            continue
+        try:
+            geom = to_shape(g)
+        except Exception:
+            continue
+        if geom.geom_type in ("Polygon", "MultiPolygon") and not geom.is_valid:
+            geom = geom.buffer(0)
+        if geom.is_empty or geom.geom_type not in allowed_geom_types:
+            continue
+        geoms.append(geom)
+        records.append(_sanitize_export_properties(feat.get("properties")))
+    if not geoms:
+        return []
+    shp_file = os.path.join(out_dir, f"{shp_base}.shp")
+    gpd.GeoDataFrame(records, geometry=geoms, crs="EPSG:4326").to_file(shp_file)
+    written = []
+    for ext in (".shp", ".shx", ".dbf", ".prj", ".cpg"):
+        fn = os.path.join(out_dir, f"{shp_base}{ext}")
+        if os.path.exists(fn):
+            written.append(fn)
+    return written
+
+
+@app.post("/api/export/roads-bundle", dependencies=[Depends(require_api_key)])
+async def api_export_roads_bundle(data: Dict):
+    """Export Roads prediction as one main folder containing 'centerlines' and 'roads polygons' subfolders."""
+    try:
+        poly_raw = data.get("polygon_geojson")
+        poly_features = poly_raw.get("features") if isinstance(poly_raw, dict) else (poly_raw if isinstance(poly_raw, list) else [])
+        poly_features = [
+            f for f in (poly_features or [])
+            if ((f.get("geometry") or {}).get("type") in ("Polygon", "MultiPolygon"))
+        ]
+        if not poly_features:
+            return JSONResponse({"success": False, "error": "No road polygon features provided. Run PREDICT first."}, status_code=400)
+
+        cl_raw = data.get("centerline_geojson")
+        cl_features = cl_raw.get("features") if isinstance(cl_raw, dict) else (cl_raw if isinstance(cl_raw, list) else [])
+        cl_features = [
+            f for f in (cl_features or [])
+            if ((f.get("geometry") or {}).get("type") in ("LineString", "MultiLineString"))
+        ]
+        if not cl_features:
+            cl_features = _extract_road_centerlines(poly_features)
+
+        export_format = str(data.get("export_format") or "shapefile").strip().lower()
+        if export_format not in ("shapefile", "geojson"):
+            export_format = "shapefile"
+
+        raw_label = str(data.get("label") or training_state.current_label or "road")
+        safe_label = re.sub(r"[^a-zA-Z0-9_-]+", "_", raw_label.lower()).strip("_") or "road"
+        sub_root = "geojson" if export_format == "geojson" else "shp"
+        base_out_dir = os.path.join("labels", safe_label, "evaluation", sub_root)
+        os.makedirs(base_out_dir, exist_ok=True)
+
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        bundle_name = f"roads_{'geojson' if export_format == 'geojson' else 'export'}_{stamp}"
+        main_dir = os.path.join(base_out_dir, bundle_name)
+        centerlines_dir = os.path.join(main_dir, "centerlines")
+        polygons_dir = os.path.join(main_dir, "roads polygons")
+        os.makedirs(centerlines_dir, exist_ok=True)
+        os.makedirs(polygons_dir, exist_ok=True)
+
+        files_to_zip = []
+        poly_written = 0
+        cl_written = 0
+
+        if export_format == "geojson":
+            def _clean_gj(feats):
+                out = []
+                for f in (feats or []):
+                    item = {"type": "Feature", "geometry": f.get("geometry"), "properties": _sanitize_export_properties(f.get("properties"))}
+                    if f.get("bbox"):
+                        item["bbox"] = f["bbox"]
+                    out.append(item)
+                return {"type": "FeatureCollection", "features": out}
+
+            poly_gj_path = os.path.join(polygons_dir, "roads_polygons.geojson")
+            with open(poly_gj_path, "w", encoding="utf-8") as fh:
+                json.dump(_clean_gj(poly_features), fh, indent=2)
+            files_to_zip.append((poly_gj_path, f"{bundle_name}/roads polygons/roads_polygons.geojson"))
+            poly_written = len(poly_features)
+
+            cl_gj_path = os.path.join(centerlines_dir, "road_centerlines.geojson")
+            with open(cl_gj_path, "w", encoding="utf-8") as fh:
+                json.dump(_clean_gj(cl_features), fh, indent=2)
+            files_to_zip.append((cl_gj_path, f"{bundle_name}/centerlines/road_centerlines.geojson"))
+            cl_written = len(cl_features)
+        else:
+            poly_files = _write_features_to_shapefile(
+                poly_features, polygons_dir, "roads_polygons", allowed_geom_types=("Polygon", "MultiPolygon")
+            )
+            for fn in poly_files:
+                files_to_zip.append((fn, f"{bundle_name}/roads polygons/{os.path.basename(fn)}"))
+            poly_written = len(poly_features) if poly_files else 0
+
+            cl_files = _write_features_to_shapefile(
+                cl_features, centerlines_dir, "road_centerlines", allowed_geom_types=("LineString", "MultiLineString")
+            )
+            for fn in cl_files:
+                files_to_zip.append((fn, f"{bundle_name}/centerlines/{os.path.basename(fn)}"))
+            cl_written = len(cl_features) if cl_files else 0
+
+        zip_filename = f"{bundle_name}.zip"
+        zip_path = os.path.join(base_out_dir, zip_filename)
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            # Ensure both subfolder entries always appear inside the main folder even if centerlines are empty
+            zf.writestr(f"{bundle_name}/centerlines/", "")
+            zf.writestr(f"{bundle_name}/roads polygons/", "")
+            for src_path, arcname in files_to_zip:
+                zf.write(src_path, arcname)
+
+        return JSONResponse({
+            "success": True,
+            "zip_url": f"/labels/{safe_label}/evaluation/{sub_root}/{zip_filename}",
+            "filename": zip_filename,
+            "folder_name": bundle_name,
+            "folder_path": main_dir,
+            "polygon_count": poly_written,
+            "centerline_count": cl_written,
+            "centerline_geojson": {"type": "FeatureCollection", "features": cl_features},
+        })
+    except Exception as e:
+        traceback.print_exc()
+        return JSONResponse({"success": False, "error": str(e)}, status_code=500)
+
+
 @app.post("/api/postprocess", dependencies=[Depends(require_api_key)])
 async def api_postprocess(data: Dict):
     """Apply simple geometry post-processing (e.g. edge straightening for Buildings) to existing prediction GeoJSON."""

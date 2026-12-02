@@ -166,6 +166,8 @@ let lastPredictionCoveragePct = null;
 let lastPredictionCoverageMeta = null;
 let lastRoadCenterlinesGeojson = null;
 let lastRoadCenterlinesShp = null;
+let lastRoadsBundleShpZip = null;
+let lastRoadsBundleGeojsonZip = null;
 let currentBackbone = 'unet';
 let currentMode = 'binary';
 let lastEvaluateMetrics = null;
@@ -2264,6 +2266,8 @@ function handlePredictionResponse(d, predictionStartedAt, ps) {
     originalPredictionShp = lastPredictionShp || null;
     lastRoadCenterlinesGeojson = null;
     lastRoadCenterlinesShp = null;
+    lastRoadsBundleShpZip = null;
+    lastRoadsBundleGeojsonZip = null;
     const diagRatio = d?.diagnostics?.semantic_foreground_ratio;
     lastPredictionCoveragePct = Number.isFinite(Number(d.coverage_pct)) ? Number(d.coverage_pct) : (Number.isFinite(Number(diagRatio)) ? Number(diagRatio) * 100 : 0);
     lastPredictionCoverageMeta = { coverage_pct: lastPredictionCoveragePct, covered_area_m2: Number(d.covered_area_m2 || 0), aoi_area_m2: Number(d.aoi_area_m2 || 0) };
@@ -2541,6 +2545,7 @@ function clearPrediction() {
     originalPredictionGeojson = null; originalPredictionShp = null;
     lastPredictionCoveragePct = null; lastPredictionCoverageMeta = null;
     lastRoadCenterlinesGeojson = null; lastRoadCenterlinesShp = null;
+    lastRoadsBundleShpZip = null; lastRoadsBundleGeojsonZip = null;
     updatePredictMetricDisplay(0, { updateStatus: false });
     const summaryEl = document.getElementById('postProcessSummary'); if (summaryEl) summaryEl.innerHTML = '';
     document.getElementById('predictResults').innerHTML = '<p style="color:#64748b;font-size:11px;">No predictions yet</p>';
@@ -2745,11 +2750,69 @@ function resetPostProcessing() {
     if (sel) sel.value = 'none';
     onPostProcessTypeChange();
 }
+function triggerFileDownload(url, filename) {
+    if (!url) return;
+    const a = document.createElement('a');
+    a.href = url;
+    if (filename) a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+}
+
+function downloadRoadsBundle(exportFormat) {
+    const fmt = exportFormat === 'geojson' ? 'geojson' : 'shapefile';
+    const polySrc = (originalPredictionGeojson && Array.isArray(originalPredictionGeojson.features) && originalPredictionGeojson.features.length)
+        ? originalPredictionGeojson
+        : lastPredictionGeojson;
+    if (!polySrc || !polySrc.features || !polySrc.features.length) {
+        addLog('warning', 'Run PREDICT first before exporting Roads layers.');
+        return;
+    }
+
+    const cachedZip = fmt === 'geojson' ? lastRoadsBundleGeojsonZip : lastRoadsBundleShpZip;
+    if (cachedZip) {
+        triggerFileDownload(cachedZip, cachedZip.split('/').pop() || `roads_export.zip`);
+        return;
+    }
+
+    addLog('info', `Preparing Roads ${fmt === 'geojson' ? 'GeoJSON' : 'Shapefile'} folder (centerlines + roads polygons)...`);
+    fetch('/api/export/roads-bundle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            label: currentLabel || 'road',
+            export_format: fmt,
+            polygon_geojson: polySrc,
+            centerline_geojson: lastRoadCenterlinesGeojson || null,
+        })
+    })
+    .then(async r => { const d = await r.json(); if (!r.ok || !d.success) throw new Error(d.error || `HTTP ${r.status}`); return d; })
+    .then(d => {
+        if (!lastRoadCenterlinesGeojson && d.centerline_geojson) {
+            lastRoadCenterlinesGeojson = d.centerline_geojson;
+        }
+        if (fmt === 'geojson') {
+            lastRoadsBundleGeojsonZip = d.zip_url || null;
+        } else {
+            lastRoadsBundleShpZip = d.zip_url || null;
+        }
+        addLog('success', `Downloaded ${d.folder_name} (centerlines: ${d.centerline_count}, roads polygons: ${d.polygon_count})`);
+        triggerFileDownload(d.zip_url, d.filename);
+    })
+    .catch(e => {
+        addLog('error', 'Roads export failed: ' + e.message);
+    });
+}
+
 function downloadShapefile() {
+    const featureType = document.getElementById('postProcessType')?.value || 'none';
+    if (featureType === 'roads') {
+        downloadRoadsBundle('shapefile');
+        return;
+    }
     if (lastPredictionShp) {
-        const a = document.createElement('a'); a.href = lastPredictionShp;
-        a.download = lastPredictionShp.split('/').pop() || 'prediction.zip';
-        document.body.appendChild(a); a.click(); document.body.removeChild(a);
+        triggerFileDownload(lastPredictionShp, lastPredictionShp.split('/').pop() || 'prediction.zip');
     } else if (lastPredictionGeojson && lastPredictionGeojson.features && lastPredictionGeojson.features.length) {
         fetch('/api/export/shapefile', {
             method: 'POST',
@@ -2759,13 +2822,17 @@ function downloadShapefile() {
             if (d.success && d.filename) {
                 const safe = (currentLabel || 'prediction').toLowerCase().replace(' ', '_');
                 const rel = `/labels/${safe}/evaluation/shp/${d.filename}`;
-                const a = document.createElement('a'); a.href = rel; a.download = d.filename;
-                document.body.appendChild(a); a.click(); document.body.removeChild(a);
+                triggerFileDownload(rel, d.filename);
             }
         });
     }
 }
 function downloadGeoJSON() {
+    const featureType = document.getElementById('postProcessType')?.value || 'none';
+    if (featureType === 'roads') {
+        downloadRoadsBundle('geojson');
+        return;
+    }
     if (!lastPredictionGeojson) return;
     const cleanGeojson = {
         type: 'FeatureCollection',
