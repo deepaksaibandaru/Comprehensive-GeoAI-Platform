@@ -218,7 +218,19 @@ def task_for(model_type):
 # INFERENCE FUNCTION SELECTION - FIXED
 # =========================================================
 
-def _inference_function_for(kind, model_type=""):
+def _is_binary_seg_object_detector(meta=None, model_type=""):
+    mt = normalize_model_type(model_type or (meta or {}).get("model_type", ""))
+    if mt == "sam_road":
+        return True
+    if model_kind(mt) != "segmentation":
+        return False
+    mode = str((meta or {}).get("mode", "binary")).lower()
+    names = (meta or {}).get("class_names") or []
+    num_cls = int((meta or {}).get("num_classes") or len(names) or 2)
+    return mode == "binary" or num_cls <= 2
+
+
+def _inference_function_for(kind, model_type="", meta=None):
     """
     Returns:
         filename, source code, completeness status
@@ -248,7 +260,8 @@ def _inference_function_for(kind, model_type=""):
 
     if kind == "segmentation":
         seg_script_path = os.path.join(os.path.dirname(__file__), "utils", "BraeinAISegmentationDetector.py")
-        fn_name = "BraeinAISegmentationDetector.py" if mt == "sam_road" else "BraeinAIImageClassifier.py"
+        is_obj_seg = _is_binary_seg_object_detector(meta, mt)
+        fn_name = "BraeinAISegmentationDetector.py" if is_obj_seg else "BraeinAIImageClassifier.py"
         if os.path.exists(seg_script_path):
             with open(seg_script_path, "r", encoding="utf-8") as f:
                 return (fn_name, f.read(), True)
@@ -534,9 +547,10 @@ def build_emd(
 
     mt_norm = normalize_model_type(model_type_raw)
     is_sam_road = (mt_norm == "sam_road")
+    is_seg_obj_detector = _is_binary_seg_object_detector(meta, mt_norm)
     is_instance_or_det = (kind in ("instance_segmentation", "detection") or mt_norm == "mask_rcnn")
 
-    if is_instance_or_det or is_sam_road:
+    if is_instance_or_det or is_seg_obj_detector:
         esri_classes = []
         fg_names = [n for n in names if n.lower() not in ("background", "default", "unknown")]
         if not fg_names and len(names) > 1:
@@ -544,7 +558,7 @@ def build_emd(
         elif not fg_names:
             fg_names = ["road" if is_sam_road else "object"]
         for idx, n in enumerate(fg_names):
-            color = [55, 224, 69] if is_sam_road else _PALETTE[idx % len(_PALETTE)]
+            color = [55, 224, 69] if is_sam_road else _PALETTE[(idx + 1) % len(_PALETTE)]
             esri_classes.append({
                 "Value": idx + 1,
                 "Name": n,
@@ -574,11 +588,11 @@ def build_emd(
 
     mode = str(meta.get("mode", "binary")).lower()
 
-    if is_sam_road:
+    if is_seg_obj_detector:
         esri_model_type = "ObjectDetection"
         task = "DetectObjectsUsingDeepLearning"
         output_kind = "polygons"
-        if not inference_function:
+        if not inference_function or inference_function == "BraeinAIImageClassifier.py":
             inference_function = "BraeinAISegmentationDetector.py"
         framework = "BraeinAISegmentationDetector"
         model_config = "BraeinAISegmentationDetector"
@@ -640,7 +654,7 @@ def build_emd(
             "%s trained in Braein.ai."
             % (meta.get("architecture") or model_type_raw)
         ),
-        "Padding": 56 if (is_instance_or_det or mt_norm == "mask_rcnn") else 64,
+        "Padding": 56 if (is_instance_or_det or mt_norm == "mask_rcnn") else min(64, max(8, tile // 2)),
         "BatchSize": 1,
     }
 
@@ -772,7 +786,7 @@ def export_dlpk(
     state_dict_name = stem + ".pth"
 
     # FIX: Function is now defined above.
-    fn_name, fn_source, fn_complete = _inference_function_for(kind, meta.get("model_type", ""))
+    fn_name, fn_source, fn_complete = _inference_function_for(kind, meta.get("model_type", ""), meta=meta)
 
     torchscript_name = None
     torchscript_bytes = None
