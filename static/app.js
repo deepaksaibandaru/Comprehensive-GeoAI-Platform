@@ -1579,7 +1579,7 @@ function loadModels(forceRefresh = false) {
         raw.forEach(m => {
             const filepath = normalizeModelPath(m.filepath || m.path);
             if (!filepath) return;
-            const key = (m.model_name || m.filename || filepath).toLowerCase(); 
+            const key = (m.source === 'imported') ? filepath.toLowerCase() : (m.model_name || m.filename || filepath).toLowerCase(); 
             const row = { ...m, filepath, path: filepath, model_path: filepath, model_name: m.model_name || m.filename || 'model', key: key };
             const previous = byKey.get(key);
             if (!previous || (row.is_dlpk && !previous.is_dlpk) || (row.best_iou > (previous.best_iou || 0))) byKey.set(key, row);
@@ -1960,7 +1960,7 @@ function _uploadModelPackage(input, { buttonSelector, endpoint, logPrefix }) {
             }
 
             addLog('success', `${logPrefix} -> ` + (j.model_path || j.extract_dir || ''));
-            const p = loadModels();
+            const p = loadModels(true);
             if (p && typeof p.then === 'function') {
                 p.then(() => {
                     if (!j.model_path) return;
@@ -2092,7 +2092,7 @@ function loadModelsForModal() {
             const seenKeys = new Set();
             const rows = rawRows.filter(m => {
                 const filepath = normalizeModelPath(m.filepath || m.path);
-                const key = (m.model_name || m.filename || filepath).toLowerCase();
+                const key = (m.source === 'imported') ? filepath.toLowerCase() : (m.model_name || m.filename || filepath).toLowerCase();
                 if (!key || seenKeys.has(key)) return false;
                 seenKeys.add(key); 
                 m.key = key;

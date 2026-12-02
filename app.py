@@ -2974,7 +2974,7 @@ def _discover_model_records(include_shadowed: bool = False):
         except OSError:
             modified_ts, size_mb, modified = 0, 0.0, ""
 
-        model_name = str(ckpt.get("model_name") or os.path.splitext(filename)[0])
+        model_name = os.path.splitext(filename)[0] if source == "imported" else str(ckpt.get("model_name") or os.path.splitext(filename)[0])
         if source == "project":
             label_value = str(
                 ckpt.get("label")
@@ -3026,7 +3026,10 @@ async def list_models():
         # Deduplicate models by logical identity so users never see repeated entries for the same model
         deduped = {}
         for m in models:
-            dedup_key = _model_dedup_key(m.get("model_name"), m.get("filename", ""))
+            if m.get("source") == "imported":
+                dedup_key = f"imported::{os.path.normcase(os.path.realpath(m.get('filepath', '')))}"
+            else:
+                dedup_key = _model_dedup_key(m.get("model_name"), m.get("filename", ""))
             
             if dedup_key not in deduped:
                 deduped[dedup_key] = m
@@ -3288,36 +3291,38 @@ async def api_models_import_pth(file: UploadFile = File(...)):
 
         # Validate that the uploaded checkpoint can actually be loaded cleanly
         _, meta = load_checkpoint(target, torch.device("cpu"))
+        imported_name = os.path.splitext(os.path.basename(target))[0]
 
-        # Ensure bare state_dict .pth uploads also appear in _discover_model_records
+        # Ensure uploaded .pth preserves a distinct model_name and appears in _discover_model_records
         if ext in (".pth", ".ckpt"):
             try:
                 raw = safe_torch_load(target, map_location="cpu", context="api_models_import_pth")
-                if isinstance(raw, dict) and "model_state_dict" not in raw:
-                    vals = list(raw.values())[:8]
-                    if vals and all(hasattr(v, "shape") for v in vals):
-                        wrapped = {
-                            "model_state_dict": raw,
-                            "model_name": meta.get("model_name") or stem,
-                            "model_type": meta.get("model_type", "unet"),
-                            "architecture": meta.get("architecture"),
-                            "backbone": meta.get("backbone", "resnet50"),
-                            "mode": meta.get("mode", "binary"),
-                            "num_classes": int(meta.get("num_classes", 2)),
-                            "class_names": meta.get("class_names") or ["background", "object"],
-                            "tile_size": int(meta.get("tile_size") or 256),
-                            "target_size": int(meta.get("target_size") or 256),
-                            "epoch": int(meta.get("epoch") or 0),
-                            "best_iou": float(meta.get("best_iou") or 0.0),
-                        }
-                        torch.save(wrapped, target)
+                if isinstance(raw, dict):
+                    if "model_state_dict" not in raw:
+                        vals = list(raw.values())[:8]
+                        if vals and all(hasattr(v, "shape") for v in vals):
+                            raw = {
+                                "model_state_dict": raw,
+                                "model_type": meta.get("model_type", "unet"),
+                                "architecture": meta.get("architecture"),
+                                "backbone": meta.get("backbone", "resnet50"),
+                                "mode": meta.get("mode", "binary"),
+                                "num_classes": int(meta.get("num_classes", 2)),
+                                "class_names": meta.get("class_names") or ["background", "object"],
+                                "tile_size": int(meta.get("tile_size") or 256),
+                                "target_size": int(meta.get("target_size") or 256),
+                                "epoch": int(meta.get("epoch") or 0),
+                                "best_iou": float(meta.get("best_iou") or 0.0),
+                            }
+                    raw["model_name"] = imported_name
+                    torch.save(raw, target)
             except Exception:
                 pass
 
         return JSONResponse({
             "success": True,
             "model_path": os.path.abspath(target),
-            "model_name": meta.get("model_name") or stem,
+            "model_name": imported_name,
             "model_type": meta.get("model_type"),
             "architecture": meta.get("architecture"),
             "class_names": meta.get("class_names"),
