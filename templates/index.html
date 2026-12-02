@@ -790,6 +790,8 @@
                 <div class="datasets-header">
                     <div><h3><i class="fas fa-robot"></i> Your Models</h3><div class="breadcrumb">Home / <span>Models</span></div></div>
                     <div style="display:flex;gap:8px;align-items:center;">
+                        <input type="file" id="pthImportInput" accept=".pth,.pt,.ckpt" style="display:none;" onchange="importPth(this)">
+                        <button class="btn btn-secondary btn-sm" data-requires-capability="can_train" onclick="document.getElementById('pthImportInput').click()"><i class="fas fa-file-upload"></i> Import .pth</button>
                         <input type="file" id="dlpkImportInput" accept=".dlpk,.zip" style="display:none;" onchange="importDlpk(this)">
                         <button class="btn btn-secondary btn-sm" data-requires-capability="can_train" onclick="document.getElementById('dlpkImportInput').click()"><i class="fas fa-file-import"></i> Import .dlpk</button>
                         <button class="btn btn-info btn-sm" onclick="loadModels()"><i class="fas fa-sync"></i> Refresh</button>
@@ -886,7 +888,7 @@
         </div>
     </div>
 
-    <script src="/static/app.js?v=geoai-roads-bundle-20261202-v17"></script>
+    <script src="/static/app.js?v=geoai-import-pth-20261202-v18"></script>
     <script>
     // Direct global definition for shapefile upload & AOI management (bypasses browser caching)
     window.handlePredictShpUpload = function(event) {
