@@ -384,8 +384,46 @@ function initPredictMapDirect() {
         window.predictDrawnItems = predictDrawnItems;
         predictDrawControl = new L.Control.Draw({ position: 'topright', draw: { polygon: {allowIntersection: false, shapeOptions:{color:'#fbbf24',weight:3,fillOpacity:0.3}}, rectangle: {shapeOptions:{color:'#60a5fa',weight:3,fillOpacity:0.3}}, circle: {shapeOptions:{color:'#34d399',weight:3,fillOpacity:0.3}}, polyline: false, marker: false, circlemarker: false }, edit: {featureGroup: predictDrawnItems, remove: true} });
         mapPredict.addControl(predictDrawControl);
-        mapPredict.on(L.Draw.Event.CREATED, function(ev) { predictDrawnItems.clearLayers(); predictDrawnItems.addLayer(ev.layer); aoiLayer = ev.layer; const b = ev.layer.getBounds(); if (b.isValid()) { aoiBounds = b; const s = document.getElementById('predictStatusText'); if (s) s.textContent = '📍 AOI set — click PREDICT'; } });
-        mapPredict.on(L.Draw.Event.DELETED, function() { aoiBounds = null; aoiLayer = null; });
+        mapPredict.on(L.Draw.Event.CREATED, function(ev) {
+            predictDrawnItems.clearLayers();
+            if (window.aoiLayer && window.aoiLayer !== ev.layer && typeof window.aoiLayer.remove === 'function') {
+                try { window.aoiLayer.remove(); } catch(e) {}
+            }
+            predictDrawnItems.addLayer(ev.layer);
+            aoiLayer = ev.layer;
+            window.aoiLayer = ev.layer;
+            const b = ev.layer.getBounds();
+            if (b.isValid()) {
+                aoiBounds = b;
+                window.aoiBounds = b;
+                const gj = (ev.layer && typeof ev.layer.toGeoJSON === 'function') ? ev.layer.toGeoJSON() : null;
+                const gtype = gj && gj.geometry && gj.geometry.type;
+                window.predictAoiGeometry = (gtype === 'Polygon' || gtype === 'MultiPolygon') ? gj.geometry : null;
+
+                const card = document.getElementById('predictAoiCard');
+                const badge = document.getElementById('predictAoiBadge');
+                const clearBtn = document.getElementById('btnClearPredictAoi');
+                const nameEl = document.getElementById('predictAoiName');
+                const areaEl = document.getElementById('predictAoiArea');
+                const detEl = document.getElementById('predictAoiDetails');
+                if (card) card.style.display = 'block';
+                if (badge) badge.style.display = 'inline-block';
+                if (clearBtn) clearBtn.style.display = 'inline-block';
+                if (nameEl) nameEl.textContent = 'Drawn AOI';
+                if (areaEl) areaEl.textContent = '';
+                if (detEl) detEl.textContent = `[${b.getSouth().toFixed(4)}, ${b.getWest().toFixed(4)}] to [${b.getNorth().toFixed(4)}, ${b.getEast().toFixed(4)}]`;
+
+                const s = document.getElementById('predictStatusText');
+                if (s) s.textContent = '📍 AOI set — click PREDICT';
+            }
+        });
+        mapPredict.on(L.Draw.Event.DELETED, function() {
+            if (typeof window.clearPredictAoi === 'function') {
+                window.clearPredictAoi();
+            } else {
+                aoiBounds = null; window.aoiBounds = null; aoiLayer = null; window.aoiLayer = null; window.predictAoiGeometry = null;
+            }
+        });
         setTimeout(function() { if (mapPredict) { mapPredict.invalidateSize(); predictMapInitialized = true; } }, 400);
     } catch (e) { console.error('Predict map init error:', e); }
 }
