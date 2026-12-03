@@ -4454,6 +4454,14 @@ async def predict_compat(data: Dict):
             except Exception as clip_err:
                 print(f"[PREDICT] AOI clipping error: {clip_err}", flush=True)
             
+        raw_features = features
+        req_feature_type = str(data.get("feature_type") or "").strip().lower()
+        postprocess_applied = False
+        pp_ignored_minor = 0
+        if req_feature_type in ("buildings", "storage_tanks") and features:
+            features, pp_ignored_minor = _apply_postprocess_to_features(features, req_feature_type)
+            postprocess_applied = True
+
         coverage_ref_shape = aoi_clip_shape if (aoi_clip_shape is not None and not aoi_clip_shape.is_empty) else None
         if coverage_ref_shape is None and bounds and all(k in bounds for k in ("west", "south", "east", "north")):
             try:
@@ -4464,6 +4472,7 @@ async def predict_compat(data: Dict):
 
         # Clean RFC 7946 GeoJSON: no top-level crs property (standard requires EPSG:4326 without crs tag)
         geojson = {"type": "FeatureCollection", "features": features}
+        raw_geojson = {"type": "FeatureCollection", "features": raw_features} if postprocess_applied else None
         out_dir = os.path.join("labels", safe_label, "evaluation", "geojson"); os.makedirs(out_dir, exist_ok=True)
         out_path = os.path.join(out_dir, f"predict_{datetime.now().strftime('%Y%m%d_%H%M%S')}.geojson")
         with open(out_path, "w", encoding="utf-8") as f: json.dump(geojson, f, indent=2)
@@ -4501,7 +4510,7 @@ async def predict_compat(data: Dict):
                 print(f"[predict] Shapefile export warning: {shp_err}")
         
         max_conf = round(float(np.max(score_np)), 4) if (is_detector and len(score_np)) else None
-        return JSONResponse({"success": True, "geojson": geojson, "num_objects": len(features), "coverage_pct": coverage_pct, "covered_area_m2": covered_area_m2, "aoi_area_m2": aoi_area_m2, "max_confidence": max_conf, "raw_candidate_count": int(len(score_np)) if is_detector else None, "duration_seconds": round(time.perf_counter() - prediction_started_at, 2), "shp_url": shp_url, "raster_bounds": raster_bounds, "is_geotiff": is_geotiff_mode, "model": {"checkpoint": os.path.basename(os.path.abspath(model_path)), "epoch": meta.get("epoch", "unknown"), "architecture": meta.get("architecture", model_type), "model_type": model_type, "mode": mode, "tile_size": tile_size, "threshold": threshold, "min_area": min_area, "smooth_sigma": smooth_sigma, "simplify_tolerance": simplify_tolerance, "morph_close": morph_close}, "diagnostics": {"native_detector": is_detector, "semantic_tiles_processed": tiles_processed if not is_detector else None, "semantic_foreground_pixels": foreground_pixels if not is_detector else None, "semantic_foreground_ratio": foreground_ratio if not is_detector else None, "semantic_components_kept": components_kept if not is_detector else None, "semantic_components_removed": components_removed if not is_detector else None, "postprocessing": ({"smooth_sigma": smooth_sigma, "simplify_tolerance": simplify_tolerance, "morph_close": morph_close, "min_area": min_area} if not is_detector else None), "raw_detector_instances": raw_count if is_detector else None, "aoi_clip": ({"kept": len(features), "dropped": dropped} if dropped or aoi_bounds else None)}})
+        return JSONResponse({"success": True, "geojson": geojson, "raw_geojson": raw_geojson, "postprocess_applied": postprocess_applied, "postprocess_feature_type": (req_feature_type if postprocess_applied else None), "ignored_minor": pp_ignored_minor, "num_objects": len(features), "coverage_pct": coverage_pct, "covered_area_m2": covered_area_m2, "aoi_area_m2": aoi_area_m2, "max_confidence": max_conf, "raw_candidate_count": int(len(score_np)) if is_detector else None, "duration_seconds": round(time.perf_counter() - prediction_started_at, 2), "shp_url": shp_url, "raster_bounds": raster_bounds, "is_geotiff": is_geotiff_mode, "model": {"checkpoint": os.path.basename(os.path.abspath(model_path)), "epoch": meta.get("epoch", "unknown"), "architecture": meta.get("architecture", model_type), "model_type": model_type, "mode": mode, "tile_size": tile_size, "threshold": threshold, "min_area": min_area, "smooth_sigma": smooth_sigma, "simplify_tolerance": simplify_tolerance, "morph_close": morph_close}, "diagnostics": {"native_detector": is_detector, "semantic_tiles_processed": tiles_processed if not is_detector else None, "semantic_foreground_pixels": foreground_pixels if not is_detector else None, "semantic_foreground_ratio": foreground_ratio if not is_detector else None, "semantic_components_kept": components_kept if not is_detector else None, "semantic_components_removed": components_removed if not is_detector else None, "postprocessing": ({"smooth_sigma": smooth_sigma, "simplify_tolerance": simplify_tolerance, "morph_close": morph_close, "min_area": min_area} if not is_detector else None), "raw_detector_instances": raw_count if is_detector else None, "aoi_clip": ({"kept": len(features), "dropped": dropped} if dropped or aoi_bounds else None)}})
     except HTTPException: raise
     except Exception as e:
         traceback.print_exc(); return JSONResponse({"success": False, "error": str(e)}, status_code=500)
@@ -4832,6 +4841,84 @@ def _deduplicate_tank_features(features):
             kept.append(cur)
 
     return [item["feat"] for item in kept], dup_count
+
+def _apply_postprocess_to_features(features, feature_type):
+    """Apply feature-specific geometry post-processing ('buildings' or 'storage_tanks') and return (out_features, ignored_minor)."""
+    ft = str(feature_type or "").strip().lower()
+    if ft not in ("buildings", "storage_tanks") or not features:
+        return list(features or []), 0
+
+    def _process_poly_list(poly):
+        if ft == "storage_tanks":
+            return _regularize_storage_tank_polygons(poly, min_area_m2=75.0)
+        res = _straighten_building_polygon(poly, min_area_m2=2.0)
+        if res is None:
+            return []
+        return [(res[0], res[1], None)]
+
+    out_features = []
+    ignored_minor = 0
+
+    for feat in features:
+        geom = feat.get("geometry")
+        if not geom:
+            continue
+        gtype = geom.get("type")
+        coords = geom.get("coordinates")
+        props = dict(feat.get("properties") or {})
+
+        if gtype == "Polygon" and coords and len(coords[0]) >= 3:
+            poly = ShapelyPolygon(coords[0], coords[1:] if len(coords) > 1 else None)
+            items = _process_poly_list(poly)
+            if not items:
+                ignored_minor += 1
+                continue
+            for new_geom, area_m2, diam_m in items:
+                if not isinstance(new_geom, dict):
+                    new_geom = geom
+                f_props = dict(props)
+                f_props["area_m2"] = round(area_m2, 2)
+                if diam_m is not None:
+                    f_props["diameter_m"] = round(diam_m, 2)
+                out_features.append({"type": "Feature", "geometry": new_geom, "properties": f_props})
+        elif gtype == "MultiPolygon" and coords:
+            new_parts = []
+            total_area = 0.0
+            kept_any = False
+            for part in coords:
+                if not part or len(part[0]) < 3:
+                    continue
+                poly = ShapelyPolygon(part[0], part[1:] if len(part) > 1 else None)
+                for pg, area_m2, diam_m in _process_poly_list(poly):
+                    if isinstance(pg, dict) and pg.get("coordinates"):
+                        if ft == "storage_tanks":
+                            p_props = dict(props)
+                            p_props["area_m2"] = round(area_m2, 2)
+                            if diam_m is not None:
+                                p_props["diameter_m"] = round(diam_m, 2)
+                            out_features.append({"type": "Feature", "geometry": pg, "properties": p_props})
+                            kept_any = True
+                        else:
+                            new_parts.append(pg["coordinates"])
+                            total_area += area_m2
+                            kept_any = True
+            if ft == "storage_tanks":
+                if not kept_any:
+                    ignored_minor += 1
+                continue
+            if not new_parts:
+                ignored_minor += 1
+                continue
+            props["area_m2"] = round(total_area, 2)
+            out_features.append({"type": "Feature", "geometry": {"type": "MultiPolygon", "coordinates": new_parts}, "properties": props})
+        elif ft != "storage_tanks":
+            out_features.append(feat)
+
+    if ft == "storage_tanks" and out_features:
+        out_features, dup_tanks = _deduplicate_tank_features(out_features)
+        ignored_minor += dup_tanks
+
+    return out_features, ignored_minor
 
 def _trace_clean_centerlines_from_mask(mask: np.ndarray, dist: np.ndarray, min_length_px: float = 6.0):
     """Extract spur-pruned 8-connected centerline pixel chains from a binary road mask."""
@@ -5292,76 +5379,7 @@ async def api_postprocess(data: Dict):
                 "shp_url": None
             })
 
-        def _process_poly_list(poly):
-            if feature_type == "storage_tanks":
-                return _regularize_storage_tank_polygons(poly, min_area_m2=75.0)
-            res = _straighten_building_polygon(poly, min_area_m2=2.0)
-            if res is None:
-                return []
-            return [(res[0], res[1], None)]
-
-        out_features = []
-        ignored_minor = 0
-
-        for feat in features:
-            geom = feat.get("geometry")
-            if not geom:
-                continue
-            gtype = geom.get("type")
-            coords = geom.get("coordinates")
-            props = dict(feat.get("properties") or {})
-
-            if gtype == "Polygon" and coords and len(coords[0]) >= 3:
-                poly = ShapelyPolygon(coords[0], coords[1:] if len(coords) > 1 else None)
-                items = _process_poly_list(poly)
-                if not items:
-                    ignored_minor += 1
-                    continue
-                for new_geom, area_m2, diam_m in items:
-                    if not isinstance(new_geom, dict):
-                        new_geom = geom
-                    f_props = dict(props)
-                    f_props["area_m2"] = round(area_m2, 2)
-                    if diam_m is not None:
-                        f_props["diameter_m"] = round(diam_m, 2)
-                    out_features.append({"type": "Feature", "geometry": new_geom, "properties": f_props})
-            elif gtype == "MultiPolygon" and coords:
-                new_parts = []
-                total_area = 0.0
-                kept_any = False
-                for part in coords:
-                    if not part or len(part[0]) < 3:
-                        continue
-                    poly = ShapelyPolygon(part[0], part[1:] if len(part) > 1 else None)
-                    for pg, area_m2, diam_m in _process_poly_list(poly):
-                        if isinstance(pg, dict) and pg.get("coordinates"):
-                            if feature_type == "storage_tanks":
-                                p_props = dict(props)
-                                p_props["area_m2"] = round(area_m2, 2)
-                                if diam_m is not None:
-                                    p_props["diameter_m"] = round(diam_m, 2)
-                                out_features.append({"type": "Feature", "geometry": pg, "properties": p_props})
-                                kept_any = True
-                            else:
-                                new_parts.append(pg["coordinates"])
-                                total_area += area_m2
-                                kept_any = True
-                if feature_type == "storage_tanks":
-                    if not kept_any:
-                        ignored_minor += 1
-                    continue
-                if not new_parts:
-                    ignored_minor += 1
-                    continue
-                props["area_m2"] = round(total_area, 2)
-                out_features.append({"type": "Feature", "geometry": {"type": "MultiPolygon", "coordinates": new_parts}, "properties": props})
-            else:
-                if feature_type != "storage_tanks":
-                    out_features.append(feat)
-
-        if feature_type == "storage_tanks" and out_features:
-            out_features, dup_tanks = _deduplicate_tank_features(out_features)
-            ignored_minor += dup_tanks
+        out_features, ignored_minor = _apply_postprocess_to_features(features, feature_type)
 
         out_geojson = {"type": "FeatureCollection", "features": out_features}
         safe_label = (data.get("label") or training_state.current_label or ("storage_tanks" if feature_type == "storage_tanks" else "building")).lower().replace(" ", "_")

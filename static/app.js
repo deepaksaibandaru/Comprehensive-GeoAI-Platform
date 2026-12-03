@@ -2325,7 +2325,8 @@ function createPredictGeoJsonLayer(geojson) {
 function handlePredictionResponse(d, predictionStartedAt, ps) {
     lastPredictionGeojson = d.geojson;
     lastPredictionShp = d.shp_url || d.shp_path;
-    originalPredictionGeojson = d.geojson ? JSON.parse(JSON.stringify(d.geojson)) : null;
+    const rawSrc = d.raw_geojson || d.geojson;
+    originalPredictionGeojson = rawSrc ? JSON.parse(JSON.stringify(rawSrc)) : null;
     originalPredictionShp = lastPredictionShp || null;
     lastRoadCenterlinesGeojson = null;
     lastRoadCenterlinesShp = null;
@@ -2336,11 +2337,19 @@ function handlePredictionResponse(d, predictionStartedAt, ps) {
     lastPredictionCoverageMeta = { coverage_pct: lastPredictionCoveragePct, covered_area_m2: Number(d.covered_area_m2 || 0), aoi_area_m2: Number(d.aoi_area_m2 || 0) };
     const summaryEl = document.getElementById('postProcessSummary'); if (summaryEl) summaryEl.innerHTML = '';
     const count = d.geojson ? d.geojson.features.length : 0;
-    const featureType = document.getElementById('postProcessType')?.value || 'none';
+    const ppType = document.getElementById('postProcessType')?.value || 'none';
+    const alreadyApplied = Boolean(d.postprocess_applied && d.postprocess_feature_type === ppType);
+    const ignoredMinor = Number(d.ignored_minor || 0);
     updatePredictMetricDisplay(count, { updateStatus: true });
     const elapsedSeconds = Number.isFinite(Number(d.duration_seconds)) ? Number(d.duration_seconds) : Math.max(0, (Date.now() - predictionStartedAt) / 1000);
-    if (featureType === 'roads') {
+    if (ppType === 'roads') {
         addLog('success', `Prediction completed in ${elapsedSeconds.toFixed(1)}s: ${getPredictCoveragePctText()}% road coverage in AOI (${count} segments)`);
+    } else if (alreadyApplied && ppType === 'storage_tanks') {
+        addLog('success', `Prediction completed in ${elapsedSeconds.toFixed(1)}s: ${count} circular tanks` + (ignoredMinor ? ` (${ignoredMinor} noise/non-circular patch(es) removed)` : ''));
+        if (ps) { ps.textContent = `✅ ${count} tanks (Circularized)`; ps.style.color = '#34d399'; }
+    } else if (alreadyApplied && ppType === 'buildings') {
+        addLog('success', `Prediction completed in ${elapsedSeconds.toFixed(1)}s: ${count} buildings` + (ignoredMinor ? ` (${ignoredMinor} tiny sliver(s) ignored)` : ''));
+        if (ps) { ps.textContent = `✅ ${count} objects (Straightened)`; ps.style.color = '#34d399'; }
     } else {
         addLog('success', `Prediction completed in ${elapsedSeconds.toFixed(1)}s: ${count} objects detected`);
     }
@@ -2357,9 +2366,14 @@ function handlePredictionResponse(d, predictionStartedAt, ps) {
         } catch(e) {}
     }
     renderPredictResults(d.geojson, d);
-    const ppType = document.getElementById('postProcessType')?.value || 'none';
     const ppSummaryEl = document.getElementById('postProcessSummary');
-    if (count > 0 && (ppType === 'buildings' || ppType === 'storage_tanks')) {
+    if (alreadyApplied) {
+        if (ppSummaryEl) {
+            ppSummaryEl.innerHTML = ppType === 'storage_tanks'
+                ? `<span style="color:#34d399;">✅ Applied to <b>${count}</b> storage tanks` + (ignoredMinor ? ` (${ignoredMinor} noise/non-circular removed)` : '') + `.</span>`
+                : `<span style="color:#34d399;">✅ Applied to <b>${count}</b> buildings` + (ignoredMinor ? ` (${ignoredMinor} minor ignored)` : '') + `.</span>`;
+        }
+    } else if (count > 0 && (ppType === 'buildings' || ppType === 'storage_tanks')) {
         applyPostProcessing(true);
     } else if (ppType === 'roads') {
         if (ppSummaryEl) ppSummaryEl.innerHTML = buildRoadsSummaryHtml(count);
@@ -2402,6 +2416,8 @@ function runPrediction() {
     const targetTileSizeVal = parseInt(document.getElementById('predictTileSize')?.value || '256', 10);
     const targetTileSize = (targetTileSizeVal > 0 && Number.isFinite(targetTileSizeVal)) ? targetTileSizeVal : 256;
 
+    const selectedFeatureType = document.getElementById('postProcessType')?.value || 'none';
+
     if (currentPredictSource === 'raster') {
         const rasterPath = document.getElementById('predictRasterPath')?.value?.trim();
         if (!rasterPath) {
@@ -2424,6 +2440,7 @@ function runPrediction() {
                 tile_size: targetTileSize,
                 label: currentLabel,
                 backbone: currentBackbone,
+                feature_type: selectedFeatureType,
                 aoi_bounds: aoiBoundsPayload,
                 aoi_geometry: aoiGeometryPayload
             })
@@ -2480,7 +2497,7 @@ function runPrediction() {
         if (cd.bounds?.gsd && cd.bounds.gsd > 0.8) {
             addLog('warning', `Resolution is coarse (${cd.bounds.gsd}m/px). For pinpoint buildings, zoom in to a focused area.`);
         }
-        return fetch('/predict', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ model_path: loadedModelPath, image_path: cd.filepath, bounds: cd.bounds, threshold: thr, nms_threshold: nmsThr, max_size_m: maxSz, min_size_m: minSz, regularize: regularize, label: currentLabel, backbone: currentBackbone, zoom: captureZoom, aoi_bounds: aoiBoundsPayload, aoi_geometry: aoiGeometryPayload, detection_scale: detScale, tile_size: targetTileSize, target_resolution: targetRes }) });
+        return fetch('/predict', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ model_path: loadedModelPath, image_path: cd.filepath, bounds: cd.bounds, threshold: thr, nms_threshold: nmsThr, max_size_m: maxSz, min_size_m: minSz, regularize: regularize, label: currentLabel, backbone: currentBackbone, feature_type: selectedFeatureType, zoom: captureZoom, aoi_bounds: aoiBoundsPayload, aoi_geometry: aoiGeometryPayload, detection_scale: detScale, tile_size: targetTileSize, target_resolution: targetRes }) });
     })
     .then(r => r.json()).then(d => {
         if (!d.success) { addLog('error','Predict failed: ' + (d.error||'')); if (ps) { ps.textContent = '❌ Error'; ps.style.color = '#f87171'; } return; }
