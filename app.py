@@ -4588,18 +4588,16 @@ def _straighten_building_polygon(poly_wgs84, min_area_m2=2.0):
             rings.append(_to_deg(interior.coords))
     return {"type": "Polygon", "coordinates": rings}, float(s_m.area)
 
-def _regularize_storage_tank_polygon(poly_wgs84, min_area_m2=50.0, max_area_m2=50000.0):
-    """Filter non-circular buildings/noise fragments and fit perfect circles for circular storage tanks."""
+def _fit_single_storage_tank_circle_m(p_m, _to_deg, min_area_m2=75.0, max_area_m2=50000.0):
+    """Validate circular tank geometry in local meters and return (geojson_poly, area_m2, diameter_m) or None."""
     from shapely.geometry import Point as ShapelyPoint
     try:
         from shapely import minimum_bounding_circle
     except ImportError:
         minimum_bounding_circle = None
 
-    p_m, _to_deg = _poly_to_local_metric(poly_wgs84)
-    if p_m is None:
+    if p_m is None or p_m.is_empty:
         return None
-
     area_m2 = float(p_m.area)
     perim_m = float(p_m.length)
     if area_m2 < min_area_m2 or area_m2 > max_area_m2 or perim_m <= 1e-6:
@@ -4610,8 +4608,11 @@ def _regularize_storage_tank_polygon(poly_wgs84, min_area_m2=50.0, max_area_m2=5
     if circularity < 0.50:
         return None
 
-    # Reject elongated buildings, pipe-racks, and strips via oriented bounding box aspect ratio
+    # Reject elongated buildings, pipe-racks, and square/rectangular roofs via oriented bounding box
     mrr = p_m.minimum_rotated_rectangle
+    mrr_area = float(mrr.area) if mrr is not None and not mrr.is_empty else 0.0
+    if mrr_area > 1e-6 and (area_m2 / mrr_area) > 0.91:
+        return None  # Square/rectangular footprint (~0.95-1.00) vs circle (~0.785)
     mrr_coords = list(mrr.exterior.coords) if mrr is not None and mrr.geom_type == "Polygon" else []
     if len(mrr_coords) >= 4:
         e1 = math.hypot(mrr_coords[1][0] - mrr_coords[0][0], mrr_coords[1][1] - mrr_coords[0][1])
@@ -4625,7 +4626,7 @@ def _regularize_storage_tank_polygon(poly_wgs84, min_area_m2=50.0, max_area_m2=5
     if minimum_bounding_circle is not None:
         mbc = minimum_bounding_circle(p_m)
         mbc_area = float(mbc.area) if mbc is not None and not mbc.is_empty else 0.0
-        if mbc_area <= 1e-6 or (area_m2 / mbc_area) < 0.60:
+        if mbc_area <= 1e-6 or (area_m2 / mbc_area) < 0.62:
             return None
         mc = mbc.centroid
         cx_m, cy_m = float(mc.x), float(mc.y)
@@ -4642,6 +4643,195 @@ def _regularize_storage_tank_polygon(poly_wgs84, min_area_m2=50.0, max_area_m2=5
 
     rings = [_to_deg(circle_m.exterior.coords)]
     return {"type": "Polygon", "coordinates": rings}, float(circle_m.area), float(radius_m * 2.0)
+
+def _split_merged_storage_tank_m(p_m, min_area_m2=75.0):
+    """Split touching circular tanks into separate local-meter polygons when a true neck exists between peaks."""
+    try:
+        from skimage.segmentation import watershed
+    except ImportError:
+        return []
+
+    minx, miny, maxx, maxy = p_m.bounds
+    bw, bh = maxx - minx, maxy - miny
+    if bw <= 1e-6 or bh <= 1e-6:
+        return []
+    res = 0.5 if max(bw, bh) <= 250.0 else max(0.5, max(bw, bh) / 512.0)
+    pad = 4
+    w_px = int(math.ceil(bw / res)) + 2 * pad
+    h_px = int(math.ceil(bh / res)) + 2 * pad
+    if w_px < 10 or h_px < 10 or w_px > 1024 or h_px > 1024:
+        return []
+
+    def _to_px(coords):
+        return np.array([[[int(round((x - minx) / res + pad)), int(round((maxy - y) / res + pad))]] for x, y in coords], dtype=np.int32)
+
+    mask = np.zeros((h_px, w_px), dtype=np.uint8)
+    cv2.fillPoly(mask, [_to_px(p_m.exterior.coords)], 255)
+    for hole in p_m.interiors:
+        cv2.fillPoly(mask, [_to_px(hole.coords)], 0)
+
+    dist = cv2.distanceTransform((mask > 0).astype(np.uint8), cv2.DIST_L2, 5) * res
+    max_r = float(dist.max())
+    min_r_peak = max(4.5, math.sqrt(min_area_m2 / math.pi) * 0.85)
+    if max_r < min_r_peak:
+        return []
+
+    min_peak_px = max(5, int(round(max(min_r_peak, max_r * 0.55) / res)))
+    ksize = 2 * min_peak_px + 1
+    dil = cv2.dilate(dist, np.ones((ksize, ksize), np.uint8))
+    ys, xs = np.where((dist >= dil - 1e-4) & (dist >= min_r_peak) & (mask > 0))
+    if len(xs) < 2:
+        return []
+
+    order = np.argsort(-dist[ys, xs])
+    peaks = []
+    for idx in order:
+        px_i, py_i = int(xs[idx]), int(ys[idx])
+        r_i = float(dist[py_i, px_i])
+        if any(math.hypot((px_i - qx) * res, (py_i - qy) * res) < max(r_i, qr) * 0.85 for qx, qy, qr in peaks):
+            continue
+        peaks.append((px_i, py_i, r_i))
+    if len(peaks) < 2:
+        return []
+
+    # Require a real narrow waist/neck between peaks so flat rectangular buildings never split
+    keep_peaks = [peaks[0]]
+    for px_i, py_i, r_i in peaks[1:]:
+        has_neck = False
+        for qx, qy, qr in keep_peaks:
+            steps = max(8, int(math.hypot(px_i - qx, py_i - qy)))
+            ts = np.linspace(0.0, 1.0, steps)
+            sx = np.clip(np.round(qx + ts * (px_i - qx)).astype(int), 0, w_px - 1)
+            sy = np.clip(np.round(qy + ts * (py_i - qy)).astype(int), 0, h_px - 1)
+            valley = float(dist[sy, sx].min())
+            d_centers = math.hypot((px_i - qx) * res, (py_i - qy) * res)
+            if valley <= 0.85 * min(r_i, qr) and d_centers >= 1.15 * min(r_i, qr):
+                has_neck = True
+                break
+        if has_neck:
+            keep_peaks.append((px_i, py_i, r_i))
+    if len(keep_peaks) < 2:
+        return []
+
+    markers = np.zeros((h_px, w_px), dtype=np.int32)
+    for k, (px_i, py_i, _) in enumerate(keep_peaks, start=1):
+        markers[py_i, px_i] = k
+    ws = watershed(-dist, markers, mask=(mask > 0))
+
+    parts_m = []
+    for k in range(1, len(keep_peaks) + 1):
+        reg = ((ws == k) & (mask > 0)).astype(np.uint8)
+        cnts, _ = cv2.findContours(reg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not cnts:
+            continue
+        cnt = max(cnts, key=cv2.contourArea)
+        if len(cnt) < 3:
+            continue
+        pts_m = [(minx + (pt[0][0] - pad) * res, maxy - (pt[0][1] - pad) * res) for pt in cnt]
+        sub_p = ShapelyPolygon(pts_m)
+        if not sub_p.is_valid:
+            sub_p = sub_p.buffer(0)
+        if sub_p.geom_type == "MultiPolygon":
+            non_empty = [g for g in sub_p.geoms if not g.is_empty]
+            sub_p = max(non_empty, key=lambda g: g.area) if non_empty else None
+        if sub_p is not None and not sub_p.is_empty and sub_p.geom_type == "Polygon" and sub_p.area >= min_area_m2:
+            parts_m.append(sub_p)
+    return parts_m
+
+def _regularize_storage_tank_polygons(poly_wgs84, min_area_m2=75.0, max_area_m2=50000.0):
+    """Filter noise/buildings, split merged touching tanks, and fit perfect circles."""
+    p_m, _to_deg = _poly_to_local_metric(poly_wgs84)
+    if p_m is None:
+        return []
+
+    single = _fit_single_storage_tank_circle_m(p_m, _to_deg, min_area_m2=min_area_m2, max_area_m2=max_area_m2)
+    if single is not None:
+        return [single]
+
+    if min_area_m2 * 2.0 <= float(p_m.area) <= max_area_m2 * 4.0:
+        results = []
+        for sub_m in _split_merged_storage_tank_m(p_m, min_area_m2=min_area_m2):
+            res = _fit_single_storage_tank_circle_m(sub_m, _to_deg, min_area_m2=min_area_m2, max_area_m2=max_area_m2)
+            if res is not None:
+                results.append(res)
+        return results
+    return []
+
+def _regularize_storage_tank_polygon(poly_wgs84, min_area_m2=75.0, max_area_m2=50000.0):
+    """Compatibility wrapper returning the regularized circle for a single storage tank polygon."""
+    res = _regularize_storage_tank_polygons(poly_wgs84, min_area_m2=min_area_m2, max_area_m2=max_area_m2)
+    return res[0] if len(res) == 1 else None
+
+def _deduplicate_tank_features(features):
+    """Remove duplicate or concentric overlapping tank circles so large areas never double-count the same tank."""
+    if len(features) <= 1:
+        for idx, f in enumerate(features, start=1):
+            (f.setdefault("properties", {}))["instance_id"] = idx
+        return features, 0
+
+    candidates = []
+    for f in features:
+        g = f.get("geometry") or {}
+        coords = g.get("coordinates")
+        if g.get("type") != "Polygon" or not coords or len(coords[0]) < 4:
+            continue
+        poly = ShapelyPolygon(coords[0])
+        if not poly.is_valid:
+            poly = poly.buffer(0)
+        if poly.is_empty:
+            continue
+        props = f.get("properties") or {}
+        area_m2 = float(props.get("area_m2") or 0.0)
+        conf = float(props.get("confidence") or 0.0)
+        diam_m = float(props.get("diameter_m") or (2.0 * math.sqrt(area_m2 / math.pi) if area_m2 > 0 else 0.0))
+        c = poly.centroid
+        candidates.append({
+            "feat": f,
+            "poly": poly,
+            "area_m2": area_m2,
+            "conf": conf,
+            "radius_m": diam_m * 0.5,
+            "cx": float(c.x),
+            "cy": float(c.y),
+            "bounds": poly.bounds,
+        })
+
+    # Prefer larger physical tanks over tiny rim slivers enclosed within them
+    candidates.sort(key=lambda item: (item["area_m2"], item["conf"]), reverse=True)
+    kept = []
+    dup_count = 0
+
+    for cur in candidates:
+        cb = cur["bounds"]
+        is_dup = False
+        for prev in kept:
+            pb = prev["bounds"]
+            if cb[2] <= pb[0] or cb[0] >= pb[2] or cb[3] <= pb[1] or cb[1] >= pb[3]:
+                continue
+            lat_mid = (cur["cy"] + prev["cy"]) * 0.5
+            kx = 111320.0 * max(0.1, math.cos(math.radians(lat_mid)))
+            ky = 110540.0
+            center_dist_m = math.hypot((cur["cx"] - prev["cx"]) * kx, (cur["cy"] - prev["cy"]) * ky)
+            max_r = max(cur["radius_m"], prev["radius_m"])
+            if max_r > 0 and center_dist_m < 0.72 * max_r:
+                is_dup = True
+                break
+            try:
+                if cur["poly"].intersects(prev["poly"]):
+                    inter_a = cur["poly"].intersection(prev["poly"]).area
+                    min_a = min(cur["poly"].area, prev["poly"].area)
+                    if min_a > 0 and (inter_a / min_a) >= 0.45:
+                        is_dup = True
+                        break
+            except Exception:
+                pass
+        if is_dup:
+            dup_count += 1
+        else:
+            cur["feat"].setdefault("properties", {})["instance_id"] = len(kept) + 1
+            kept.append(cur)
+
+    return [item["feat"] for item in kept], dup_count
 
 def _trace_clean_centerlines_from_mask(mask: np.ndarray, dist: np.ndarray, min_length_px: float = 6.0):
     """Extract spur-pruned 8-connected centerline pixel chains from a binary road mask."""
@@ -5102,14 +5292,13 @@ async def api_postprocess(data: Dict):
                 "shp_url": None
             })
 
-        def _process_poly(poly):
+        def _process_poly_list(poly):
             if feature_type == "storage_tanks":
-                res = _regularize_storage_tank_polygon(poly, min_area_m2=50.0)
-                return res  # (new_geom, area_m2, diam_m) or None
+                return _regularize_storage_tank_polygons(poly, min_area_m2=75.0)
             res = _straighten_building_polygon(poly, min_area_m2=2.0)
             if res is None:
-                return None
-            return res[0], res[1], None
+                return []
+            return [(res[0], res[1], None)]
 
         out_features = []
         ignored_minor = 0
@@ -5124,17 +5313,18 @@ async def api_postprocess(data: Dict):
 
             if gtype == "Polygon" and coords and len(coords[0]) >= 3:
                 poly = ShapelyPolygon(coords[0], coords[1:] if len(coords) > 1 else None)
-                res = _process_poly(poly)
-                if res is None:
+                items = _process_poly_list(poly)
+                if not items:
                     ignored_minor += 1
                     continue
-                new_geom, area_m2, diam_m = res
-                if not isinstance(new_geom, dict):
-                    new_geom = geom
-                props["area_m2"] = round(area_m2, 2)
-                if diam_m is not None:
-                    props["diameter_m"] = round(diam_m, 2)
-                out_features.append({"type": "Feature", "geometry": new_geom, "properties": props})
+                for new_geom, area_m2, diam_m in items:
+                    if not isinstance(new_geom, dict):
+                        new_geom = geom
+                    f_props = dict(props)
+                    f_props["area_m2"] = round(area_m2, 2)
+                    if diam_m is not None:
+                        f_props["diameter_m"] = round(diam_m, 2)
+                    out_features.append({"type": "Feature", "geometry": new_geom, "properties": f_props})
             elif gtype == "MultiPolygon" and coords:
                 new_parts = []
                 total_area = 0.0
@@ -5143,22 +5333,19 @@ async def api_postprocess(data: Dict):
                     if not part or len(part[0]) < 3:
                         continue
                     poly = ShapelyPolygon(part[0], part[1:] if len(part) > 1 else None)
-                    res = _process_poly(poly)
-                    if res is None:
-                        continue
-                    pg, area_m2, diam_m = res
-                    if isinstance(pg, dict) and pg.get("coordinates"):
-                        if feature_type == "storage_tanks":
-                            p_props = dict(props)
-                            p_props["area_m2"] = round(area_m2, 2)
-                            if diam_m is not None:
-                                p_props["diameter_m"] = round(diam_m, 2)
-                            out_features.append({"type": "Feature", "geometry": pg, "properties": p_props})
-                            kept_any = True
-                        else:
-                            new_parts.append(pg["coordinates"])
-                            total_area += area_m2
-                            kept_any = True
+                    for pg, area_m2, diam_m in _process_poly_list(poly):
+                        if isinstance(pg, dict) and pg.get("coordinates"):
+                            if feature_type == "storage_tanks":
+                                p_props = dict(props)
+                                p_props["area_m2"] = round(area_m2, 2)
+                                if diam_m is not None:
+                                    p_props["diameter_m"] = round(diam_m, 2)
+                                out_features.append({"type": "Feature", "geometry": pg, "properties": p_props})
+                                kept_any = True
+                            else:
+                                new_parts.append(pg["coordinates"])
+                                total_area += area_m2
+                                kept_any = True
                 if feature_type == "storage_tanks":
                     if not kept_any:
                         ignored_minor += 1
@@ -5171,6 +5358,10 @@ async def api_postprocess(data: Dict):
             else:
                 if feature_type != "storage_tanks":
                     out_features.append(feat)
+
+        if feature_type == "storage_tanks" and out_features:
+            out_features, dup_tanks = _deduplicate_tank_features(out_features)
+            ignored_minor += dup_tanks
 
         out_geojson = {"type": "FeatureCollection", "features": out_features}
         safe_label = (data.get("label") or training_state.current_label or ("storage_tanks" if feature_type == "storage_tanks" else "building")).lower().replace(" ", "_")
