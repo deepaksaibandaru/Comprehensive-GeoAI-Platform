@@ -183,12 +183,36 @@ def _update_dataset_metadata(dataset_dir: Path, split_stats: dict, dry_run: bool
             pass
 
 
+def _update_projects_chip_count(projects_file: Path, label_name: str, total_chips: int, dry_run: bool) -> list:
+    if dry_run or not projects_file.is_file():
+        return []
+    safe_lbl = label_name.lower().replace(" ", "_")
+    target_ds = f"labels/{safe_lbl}/dataset"
+    updated_names = []
+    try:
+        projects = json.loads(projects_file.read_text(encoding="utf-8"))
+        changed = False
+        for proj in projects:
+            ds_dir = str(proj.get("dataset_dir") or "").replace("\\", "/").strip().lower()
+            labels_list = [str(x).lower().replace(" ", "_") for x in (proj.get("labels") or [])]
+            if ds_dir.endswith(target_ds) or safe_lbl in labels_list:
+                proj["chips_count"] = int(total_chips)
+                changed = True
+                updated_names.append(proj.get("name") or proj.get("id") or safe_lbl)
+        if changed:
+            projects_file.write_text(json.dumps(projects, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+    return updated_names
+
+
 def clean_label_dataset(
     label_dir: Path,
     *,
     keep_neg_ratio: float = 0.0,
     min_fg_pixels: int = 1,
     dry_run: bool = False,
+    projects_file: Path | None = None,
 ) -> dict:
     if not label_dir.is_dir():
         raise FileNotFoundError(f"Label directory not found: {label_dir}")
@@ -231,7 +255,14 @@ def clean_label_dataset(
     if split_summaries:
         _update_dataset_metadata(dataset_dir, split_summaries, dry_run=dry_run)
 
-    return {"chips": chips_summary, "splits": split_summaries}
+    total_chips = sum(v["kept_total"] for v in split_summaries.values()) if split_summaries else (
+        chips_summary["kept_total"] if chips_summary else 0
+    )
+    if projects_file is None:
+        projects_file = label_dir.parent.parent / "projects" / "projects.json"
+    updated_projects = _update_projects_chip_count(projects_file, label_dir.name, total_chips, dry_run=dry_run)
+
+    return {"chips": chips_summary, "splits": split_summaries, "total_chips": total_chips, "updated_projects": updated_projects}
 
 
 def main() -> None:
@@ -262,6 +293,7 @@ def main() -> None:
         keep_neg_ratio=args.keep_neg_ratio,
         min_fg_pixels=args.min_fg_pixels,
         dry_run=args.dry_run,
+        projects_file=repo_root / "projects" / "projects.json",
     )
 
     if res["chips"]:
@@ -275,8 +307,11 @@ def main() -> None:
             f"  {split:<7s}  -> kept={st['kept_total']} (pos={st['kept_pos']}, neg={st['kept_neg']}), "
             f"removed unpaired={st['unpaired_removed']}, empty_mask={st['empty_removed']}, synced={st['sync_removed']}"
         )
+    if res["updated_projects"]:
+        print(f"  projects.json -> updated chips_count={res['total_chips']} for {res['updated_projects']}")
     print(f"{mode_tag}Done.")
 
 
 if __name__ == "__main__":
     main()
+
