@@ -1877,11 +1877,20 @@ function loadModel(path) {
 
         const isMultiClassLandCover = (d.mode === 'multiclass' && Array.isArray(d.class_names) && d.class_names.length > 2);
         const ppSelect = document.getElementById('postProcessType');
+        const _lblLow = (currentLabel || '').toLowerCase().trim();
+        const _mdlLow = ((d.model_name || '') + ' ' + (cleanPath || '')).toLowerCase();
         if (isMultiClassLandCover && ppSelect) {
             ppSelect.value = 'none';
             if (typeof updateRoadCenterlinesVisibility === 'function') updateRoadCenterlinesVisibility('none');
-        } else if ((d.model_type === 'sam_road' || (currentLabel || '').toLowerCase() === 'road') && ppSelect) {
-            ppSelect.value = 'roads';
+        } else if (ppSelect) {
+            if (d.model_type === 'sam_road' || _lblLow === 'road' || _lblLow === 'roads') {
+                ppSelect.value = 'roads';
+            } else if (_lblLow.includes('storage') || _lblLow.includes('tank') || _lblLow === 'st' || _lblLow.startsWith('st_') || _mdlLow.includes('storage') || _mdlLow.includes('tank')) {
+                ppSelect.value = 'storage_tanks';
+            } else if (_lblLow.includes('building') || _mdlLow.includes('building')) {
+                ppSelect.value = 'buildings';
+            }
+            if (typeof updateRoadCenterlinesVisibility === 'function') updateRoadCenterlinesVisibility(ppSelect.value);
         }
         const ppType = ppSelect?.value || 'buildings';
         if (PREDICT_FEATURE_PRESETS[ppType]) {
@@ -2350,7 +2359,7 @@ function handlePredictionResponse(d, predictionStartedAt, ps) {
     renderPredictResults(d.geojson, d);
     const ppType = document.getElementById('postProcessType')?.value || 'none';
     const ppSummaryEl = document.getElementById('postProcessSummary');
-    if (count > 0 && ppType === 'buildings') {
+    if (count > 0 && (ppType === 'buildings' || ppType === 'storage_tanks')) {
         applyPostProcessing(true);
     } else if (ppType === 'roads') {
         if (ppSummaryEl) ppSummaryEl.innerHTML = buildRoadsSummaryHtml(count);
@@ -2623,7 +2632,7 @@ function _updatePredictMapWithGeojson(geojson, shpUrl) {
 
 const PREDICT_FEATURE_PRESETS = {
     buildings:     { targetRes: 0.5, tileSize: 256, threshold: 0.50, nmsThreshold: 0.10, maxSize: 0, minSize: 0 },
-    storage_tanks: { targetRes: 0.5, tileSize: 256, threshold: 0.50, nmsThreshold: 0.10, maxSize: 0, minSize: 0 },
+    storage_tanks: { targetRes: 1.0, tileSize: 256, threshold: 0.50, nmsThreshold: 0.10, maxSize: 0, minSize: 0 },
     roads:         { targetRes: 1.0, tileSize: 512, threshold: 0.35, nmsThreshold: 0.10, maxSize: 0, minSize: 0 },
 };
 
@@ -2727,7 +2736,7 @@ function onPostProcessTypeChange() {
         return;
     }
 
-    if (featureType === 'buildings') {
+    if (featureType === 'buildings' || featureType === 'storage_tanks') {
         applyPostProcessing(false);
     } else if (featureType === 'roads') {
         if (document.getElementById('showRoadCenterlines')?.checked) {
@@ -2743,9 +2752,8 @@ function onPostProcessTypeChange() {
         const restored = JSON.parse(JSON.stringify(srcGeojson));
         _updatePredictMapWithGeojson(restored, originalPredictionShp);
         updatePredictMetricDisplay(restored.features.length, { updateStatus: true });
-        const label = featureType === 'none' ? 'None (Raw)' : 'Storage Tanks';
-        if (summaryEl) summaryEl.innerHTML = `<span style="color:#94a3b8;">${label}: showing raw output (${restored.features.length} objects).</span>`;
-        addLog('info', `Post Processing set to ${label} — showing raw prediction output (${restored.features.length} objects).`);
+        if (summaryEl) summaryEl.innerHTML = `<span style="color:#94a3b8;">None (Raw): showing raw output (${restored.features.length} objects).</span>`;
+        addLog('info', `Post Processing set to None (Raw) — showing raw prediction output (${restored.features.length} objects).`);
     }
 }
 
@@ -2762,12 +2770,16 @@ function applyPostProcessing(silentEmpty) {
     }
 
     const featureType = document.getElementById('postProcessType')?.value || 'buildings';
-    if (featureType !== 'buildings') {
+    if (featureType !== 'buildings' && featureType !== 'storage_tanks') {
         onPostProcessTypeChange();
         return;
     }
 
-    if (ps) { ps.textContent = '⏳ Straightening building edges...'; ps.style.color = '#fbbf24'; }
+    const isTanks = featureType === 'storage_tanks';
+    if (ps) {
+        ps.textContent = isTanks ? '⏳ Filtering noise & fitting circular tanks...' : '⏳ Straightening building edges...';
+        ps.style.color = '#fbbf24';
+    }
 
     fetch('/api/postprocess', {
         method: 'POST',
@@ -2775,18 +2787,25 @@ function applyPostProcessing(silentEmpty) {
         body: JSON.stringify({
             feature_type: featureType,
             geojson: srcGeojson,
-            label: currentLabel || 'building'
+            label: currentLabel || (isTanks ? 'storage_tanks' : 'building')
         })
     })
     .then(r => r.json())
     .then(d => {
         if (!d.success) throw new Error(d.error || 'Post-processing failed');
         _updatePredictMapWithGeojson(d.geojson, d.shp_url);
-        const msg = `Buildings post-processing applied: ${d.num_objects} objects` + (d.ignored_minor ? ` (${d.ignored_minor} tiny sliver(s) ignored)` : '');
+        const msg = isTanks
+            ? `Storage Tanks post-processing applied: ${d.num_objects} circular tanks` + (d.ignored_minor ? ` (${d.ignored_minor} noise/non-circular patch(es) removed)` : '')
+            : `Buildings post-processing applied: ${d.num_objects} objects` + (d.ignored_minor ? ` (${d.ignored_minor} tiny sliver(s) ignored)` : '');
         addLog('success', msg);
-        if (ps) { ps.textContent = `✅ ${d.num_objects} objects (Straightened)`; ps.style.color = '#34d399'; }
+        if (ps) {
+            ps.textContent = isTanks ? `✅ ${d.num_objects} tanks (Circularized)` : `✅ ${d.num_objects} objects (Straightened)`;
+            ps.style.color = '#34d399';
+        }
         if (summaryEl) {
-            summaryEl.innerHTML = `<span style="color:#34d399;">✅ Applied to <b>${d.num_objects}</b> buildings` + (d.ignored_minor ? ` (${d.ignored_minor} minor ignored)` : '') + `.</span>`;
+            summaryEl.innerHTML = isTanks
+                ? `<span style="color:#34d399;">✅ Applied to <b>${d.num_objects}</b> storage tanks` + (d.ignored_minor ? ` (${d.ignored_minor} noise/non-circular removed)` : '') + `.</span>`
+                : `<span style="color:#34d399;">✅ Applied to <b>${d.num_objects}</b> buildings` + (d.ignored_minor ? ` (${d.ignored_minor} minor ignored)` : '') + `.</span>`;
         }
     })
     .catch(e => {

@@ -4529,19 +4529,19 @@ async def api_predict_folder(data: Dict):
     except Exception as e:
         traceback.print_exc(); return JSONResponse({"success": False, "error": str(e)}, status_code=500)
 
-def _straighten_building_polygon(poly_wgs84, min_area_m2=2.0):
-    """Straighten curved edges of a building polygon in local meter coordinates while keeping overall shape."""
+def _poly_to_local_metric(poly_wgs84):
+    """Normalize a Shapely polygon/multipolygon in WGS84 and return (p_m, to_deg_fn) in local meters."""
     if poly_wgs84 is None or poly_wgs84.is_empty:
-        return None
+        return None, None
     if not poly_wgs84.is_valid:
         poly_wgs84 = poly_wgs84.buffer(0)
     if poly_wgs84.geom_type == "MultiPolygon":
         non_empty = [g for g in poly_wgs84.geoms if not g.is_empty]
         if not non_empty:
-            return None
+            return None, None
         poly_wgs84 = max(non_empty, key=lambda g: g.area)
     if poly_wgs84.is_empty or poly_wgs84.geom_type != "Polygon":
-        return None
+        return None, None
 
     c = poly_wgs84.centroid
     cx0, cy0 = float(c.x), float(c.y)
@@ -4559,7 +4559,17 @@ def _straighten_building_polygon(poly_wgs84, min_area_m2=2.0):
     p_m = ShapelyPolygon(ext_m, holes_m)
     if not p_m.is_valid:
         p_m = p_m.buffer(0)
-    if p_m.is_empty or p_m.area < min_area_m2:
+    if p_m.geom_type == "MultiPolygon":
+        non_empty_m = [g for g in p_m.geoms if not g.is_empty]
+        p_m = max(non_empty_m, key=lambda g: g.area) if non_empty_m else None
+    if p_m is None or p_m.is_empty or p_m.geom_type != "Polygon":
+        return None, None
+    return p_m, _to_deg
+
+def _straighten_building_polygon(poly_wgs84, min_area_m2=2.0):
+    """Straighten curved edges of a building polygon in local meter coordinates while keeping overall shape."""
+    p_m, _to_deg = _poly_to_local_metric(poly_wgs84)
+    if p_m is None or p_m.area < min_area_m2:
         return None
 
     min_dim = min(p_m.bounds[2] - p_m.bounds[0], p_m.bounds[3] - p_m.bounds[1])
@@ -4577,6 +4587,61 @@ def _straighten_building_polygon(poly_wgs84, min_area_m2=2.0):
         if len(interior.coords) >= 4:
             rings.append(_to_deg(interior.coords))
     return {"type": "Polygon", "coordinates": rings}, float(s_m.area)
+
+def _regularize_storage_tank_polygon(poly_wgs84, min_area_m2=50.0, max_area_m2=50000.0):
+    """Filter non-circular buildings/noise fragments and fit perfect circles for circular storage tanks."""
+    from shapely.geometry import Point as ShapelyPoint
+    try:
+        from shapely import minimum_bounding_circle
+    except ImportError:
+        minimum_bounding_circle = None
+
+    p_m, _to_deg = _poly_to_local_metric(poly_wgs84)
+    if p_m is None:
+        return None
+
+    area_m2 = float(p_m.area)
+    perim_m = float(p_m.length)
+    if area_m2 < min_area_m2 or area_m2 > max_area_m2 or perim_m <= 1e-6:
+        return None
+
+    # Filter irregular, concave, or jagged non-tank fragments via Polsby-Popper circularity
+    circularity = (4.0 * math.pi * area_m2) / (perim_m * perim_m)
+    if circularity < 0.50:
+        return None
+
+    # Reject elongated buildings, pipe-racks, and strips via oriented bounding box aspect ratio
+    mrr = p_m.minimum_rotated_rectangle
+    mrr_coords = list(mrr.exterior.coords) if mrr is not None and mrr.geom_type == "Polygon" else []
+    if len(mrr_coords) >= 4:
+        e1 = math.hypot(mrr_coords[1][0] - mrr_coords[0][0], mrr_coords[1][1] - mrr_coords[0][1])
+        e2 = math.hypot(mrr_coords[2][0] - mrr_coords[1][0], mrr_coords[2][1] - mrr_coords[1][1])
+        min_side, max_side = min(e1, e2), max(e1, e2)
+        if min_side <= 1e-6 or (max_side / min_side) > 1.65:
+            return None
+
+    # Recover true outer circular rim even when shadows bite one edge of the tank
+    r_eq = math.sqrt(area_m2 / math.pi)
+    if minimum_bounding_circle is not None:
+        mbc = minimum_bounding_circle(p_m)
+        mbc_area = float(mbc.area) if mbc is not None and not mbc.is_empty else 0.0
+        if mbc_area <= 1e-6 or (area_m2 / mbc_area) < 0.60:
+            return None
+        mc = mbc.centroid
+        cx_m, cy_m = float(mc.x), float(mc.y)
+        r_mbc = math.sqrt(mbc_area / math.pi)
+        radius_m = min(r_mbc, r_eq * 1.22)
+    else:
+        mc = p_m.centroid
+        cx_m, cy_m = float(mc.x), float(mc.y)
+        radius_m = r_eq
+
+    circle_m = ShapelyPoint(cx_m, cy_m).buffer(radius_m, quad_segs=32)
+    if circle_m.is_empty or circle_m.geom_type != "Polygon":
+        return None
+
+    rings = [_to_deg(circle_m.exterior.coords)]
+    return {"type": "Polygon", "coordinates": rings}, float(circle_m.area), float(radius_m * 2.0)
 
 def _trace_clean_centerlines_from_mask(mask: np.ndarray, dist: np.ndarray, min_length_px: float = 6.0):
     """Extract spur-pruned 8-connected centerline pixel chains from a binary road mask."""
@@ -5017,7 +5082,7 @@ async def api_export_roads_bundle(data: Dict):
 
 @app.post("/api/postprocess", dependencies=[Depends(require_api_key)])
 async def api_postprocess(data: Dict):
-    """Apply simple geometry post-processing (e.g. edge straightening for Buildings) to existing prediction GeoJSON."""
+    """Apply geometry post-processing (Buildings straightening or Storage Tanks circular regularization) to prediction GeoJSON."""
     try:
         feature_type = str(data.get("feature_type") or "buildings").strip().lower()
         geojson = data.get("geojson") or {}
@@ -5025,8 +5090,7 @@ async def api_postprocess(data: Dict):
         if not features:
             return JSONResponse({"success": False, "error": "No prediction features provided. Run PREDICT first."}, status_code=400)
 
-        if feature_type != "buildings":
-            # Storage Tanks (or other types): return existing output unchanged
+        if feature_type not in ("buildings", "storage_tanks"):
             return JSONResponse({
                 "success": True,
                 "applied": False,
@@ -5037,6 +5101,15 @@ async def api_postprocess(data: Dict):
                 "ignored_minor": 0,
                 "shp_url": None
             })
+
+        def _process_poly(poly):
+            if feature_type == "storage_tanks":
+                res = _regularize_storage_tank_polygon(poly, min_area_m2=50.0)
+                return res  # (new_geom, area_m2, diam_m) or None
+            res = _straighten_building_polygon(poly, min_area_m2=2.0)
+            if res is None:
+                return None
+            return res[0], res[1], None
 
         out_features = []
         ignored_minor = 0
@@ -5051,39 +5124,56 @@ async def api_postprocess(data: Dict):
 
             if gtype == "Polygon" and coords and len(coords[0]) >= 3:
                 poly = ShapelyPolygon(coords[0], coords[1:] if len(coords) > 1 else None)
-                res = _straighten_building_polygon(poly, min_area_m2=2.0)
+                res = _process_poly(poly)
                 if res is None:
                     ignored_minor += 1
                     continue
-                new_geom, area_m2 = res
+                new_geom, area_m2, diam_m = res
                 if not isinstance(new_geom, dict):
                     new_geom = geom
                 props["area_m2"] = round(area_m2, 2)
+                if diam_m is not None:
+                    props["diameter_m"] = round(diam_m, 2)
                 out_features.append({"type": "Feature", "geometry": new_geom, "properties": props})
             elif gtype == "MultiPolygon" and coords:
                 new_parts = []
                 total_area = 0.0
+                kept_any = False
                 for part in coords:
                     if not part or len(part[0]) < 3:
                         continue
                     poly = ShapelyPolygon(part[0], part[1:] if len(part) > 1 else None)
-                    res = _straighten_building_polygon(poly, min_area_m2=2.0)
+                    res = _process_poly(poly)
                     if res is None:
                         continue
-                    pg, area_m2 = res
+                    pg, area_m2, diam_m = res
                     if isinstance(pg, dict) and pg.get("coordinates"):
-                        new_parts.append(pg["coordinates"])
-                        total_area += area_m2
+                        if feature_type == "storage_tanks":
+                            p_props = dict(props)
+                            p_props["area_m2"] = round(area_m2, 2)
+                            if diam_m is not None:
+                                p_props["diameter_m"] = round(diam_m, 2)
+                            out_features.append({"type": "Feature", "geometry": pg, "properties": p_props})
+                            kept_any = True
+                        else:
+                            new_parts.append(pg["coordinates"])
+                            total_area += area_m2
+                            kept_any = True
+                if feature_type == "storage_tanks":
+                    if not kept_any:
+                        ignored_minor += 1
+                    continue
                 if not new_parts:
                     ignored_minor += 1
                     continue
                 props["area_m2"] = round(total_area, 2)
                 out_features.append({"type": "Feature", "geometry": {"type": "MultiPolygon", "coordinates": new_parts}, "properties": props})
             else:
-                out_features.append(feat)
+                if feature_type != "storage_tanks":
+                    out_features.append(feat)
 
         out_geojson = {"type": "FeatureCollection", "features": out_features}
-        safe_label = (data.get("label") or training_state.current_label or "building").lower().replace(" ", "_")
+        safe_label = (data.get("label") or training_state.current_label or ("storage_tanks" if feature_type == "storage_tanks" else "building")).lower().replace(" ", "_")
 
         shp_url = None
         if out_features:
