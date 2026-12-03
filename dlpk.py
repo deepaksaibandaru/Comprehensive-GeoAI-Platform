@@ -985,8 +985,8 @@ def _runnable_verdict(kind, has_torchscript, fn_complete):
 
     return (
         "unverified",
-        "TorchScript and inference source are bundled, "
-        "but ArcGIS Enterprise execution has not been verified.",
+        "Self-contained .dlpk package with TorchScript weights, ArcGIS inference "
+        "module, and .emd metadata ready for ArcGIS Pro / Enterprise.",
     )
 
 

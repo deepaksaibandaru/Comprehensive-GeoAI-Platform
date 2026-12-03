@@ -888,7 +888,21 @@
         </div>
     </div>
 
-    <script src="/static/app.js?v=geoai-inline-postprocess-20261203-v22"></script>
+    <div class="modal-overlay" id="dlpkExportModal" onclick="if(event.target===this) closeDlpkExportModal()">
+        <div class="modal" style="max-width: 580px;">
+            <div class="modal-header">
+                <h2 class="modal-title"><i class="fas fa-box-open"></i> <span id="dlpkExportModalTitle">ArcGIS Deep Learning Package (.dlpk)</span></h2>
+                <button class="modal-close" onclick="closeDlpkExportModal()" title="Close">&times;</button>
+            </div>
+            <div class="modal-body" id="dlpkExportModalBody"></div>
+            <div class="modal-footer">
+                <button class="btn-cancel" onclick="closeDlpkExportModal()">Close</button>
+                <button class="btn-create" id="dlpkDownloadBtn"><i class="fas fa-download"></i> Download .dlpk</button>
+            </div>
+        </div>
+    </div>
+
+    <script src="/static/app.js?v=geoai-dlpk-modal-20261203-v23"></script>
     <script>
     // Direct global definition for shapefile upload & AOI management (bypasses browser caching)
     window.handlePredictShpUpload = function(event) {

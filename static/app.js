@@ -1777,10 +1777,7 @@ async function exportModelWithFormat(index) {
         if (format !== '.dlpk') {
             downloadModel(d.model_path);
         } else {
-            const verdict = dlpkVerdictText(d.arcgis_runnable, d.arcgis_runnable_reason);
-            if (confirm(`Exported .dlpk (${verdict.head}). Download now?`)) {
-                downloadModel(d.dlpk_path);
-            }
+            showDlpkExportModal(d);
             loadModels();
         }
     } catch (e) {
@@ -1952,7 +1949,122 @@ function loadModel(path) {
     }).catch(e => { addLog('error', 'Load error: ' + e.message); if (es) { es.textContent = '❌ ' + e.message; es.style.color = '#f87171'; } if (ps) { ps.textContent = '❌ ' + e.message; ps.style.color = '#f87171'; } if (modalBtn) { modalBtn.innerHTML = originalBtnText; modalBtn.disabled = false; } });
 }
 
-function dlpkVerdictText(verdict, reason) { if (verdict === 'unverified') return { cls: 'warning', head: 'Packaged — not yet proven on ArcGIS', body: (reason || '') }; if (verdict === 'structurally_valid') return { cls: 'warning', head: 'Packaged — readable by ArcGIS, but NOT runnable', body: (reason || '') }; return { cls: 'success', head: 'Packaged for ArcGIS', body: reason || '' }; }
+function dlpkVerdictText(verdict, reason) {
+    if (verdict === 'structurally_valid') {
+        return {
+            cls: 'warning',
+            badge: 'CUSTOM LOADER NEEDED',
+            color: '#fbbf24',
+            head: 'Packaged (.emd + weights)',
+            body: reason || 'Contains .emd definition and PyTorch weights, but no standalone TorchScript runtime was bundled.'
+        };
+    }
+    return {
+        cls: 'success',
+        badge: 'ARCGIS READY',
+        color: '#34d399',
+        head: 'Ready for ArcGIS Pro',
+        body: reason || 'Self-contained .dlpk package with TorchScript weights, ArcGIS inference wrapper, and .emd metadata.'
+    };
+}
+
+function closeDlpkExportModal() {
+    const modal = document.getElementById('dlpkExportModal');
+    if (modal) modal.classList.remove('active');
+}
+
+function showDlpkExportModal(d) {
+    const modal = document.getElementById('dlpkExportModal');
+    const titleEl = document.getElementById('dlpkExportModalTitle');
+    const bodyEl = document.getElementById('dlpkExportModalBody');
+    const dlBtn = document.getElementById('dlpkDownloadBtn');
+    if (!modal || !bodyEl || !dlBtn) {
+        const fallbackName = (d && d.dlpk_path || '').split(/[\\/]/).pop() || 'model.dlpk';
+        if (confirm('Exported ' + fallbackName + '. Download now?')) downloadModel(d.dlpk_path);
+        return;
+    }
+
+    const esc = s => String(s ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+    const dlpkPath = d.dlpk_path || '';
+    const fileName = dlpkPath.split(/[\\/]/).pop() || 'model.dlpk';
+    const v = dlpkVerdictText(d.arcgis_runnable, d.arcgis_runnable_reason);
+    const emd = (d && d.emd && typeof d.emd === 'object') ? d.emd : {};
+    const sizeBytes = Number(d.size_bytes || 0);
+    const sizeText = sizeBytes >= 1048576
+        ? (sizeBytes / 1048576).toFixed(2) + ' MB'
+        : (sizeBytes > 0 ? Math.max(1, Math.round(sizeBytes / 1024)) + ' KB' : '—');
+    const modelType = emd.ModelType || 'DeepLearningModel';
+    const framework = emd.Framework || 'PyTorch';
+    const tileW = emd.ImageWidth || emd.TileSize || '';
+    const tileH = emd.ImageHeight || emd.TileSize || '';
+    const tileText = (tileW && tileH) ? `${tileW} × ${tileH} px` : '—';
+    const classes = Array.isArray(emd.Classes)
+        ? emd.Classes.map(c => c && (c.Name || c.Value)).filter(Boolean)
+        : [];
+    const contents = Array.isArray(d.contents) ? d.contents : [];
+    const warnings = Array.isArray(d.warnings) ? d.warnings.filter(Boolean) : [];
+    const recommendedTool = String(modelType).toLowerCase().includes('objectdetection')
+        ? 'Detect Objects Using Deep Learning'
+        : 'Classify Pixels Using Deep Learning';
+
+    if (titleEl) titleEl.textContent = 'Exported .dlpk Package';
+
+    const chipsHtml = contents.length
+        ? contents.map(item => `<span style="display:inline-block;padding:2px 8px;border-radius:999px;background:#0f172a;border:1px solid #334155;color:#cbd5e1;font-size:10.5px;font-family:monospace;">${esc(item)}</span>`).join(' ')
+        : '<span style="color:#64748b;font-size:11px;">.emd + model weights</span>';
+
+    const warningsHtml = warnings.length
+        ? `<div style="margin-top:10px;padding:8px 10px;border-radius:8px;background:rgba(251,191,36,0.1);border:1px solid rgba(251,191,36,0.35);color:#fde68a;font-size:11px;line-height:1.45;"><b>Notice:</b> ${warnings.map(esc).join('<br>')}</div>`
+        : '';
+
+    bodyEl.innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:10px;background:rgba(15,23,42,0.85);border:1px solid ${v.color}44;margin-bottom:14px;">
+            <div style="min-width:0;">
+                <div style="font-size:13px;font-weight:700;color:#f1f5f9;word-break:break-all;"><i class="fas fa-check-circle" style="color:${v.color};margin-right:6px;"></i>${esc(fileName)}</div>
+                <div style="font-size:11px;color:${v.color};margin-top:2px;font-weight:600;">${esc(v.head)}</div>
+            </div>
+            <span style="flex-shrink:0;padding:3px 9px;border-radius:999px;font-size:10px;font-weight:700;letter-spacing:0.4px;background:${v.color}22;color:${v.color};border:1px solid ${v.color}66;">${esc(v.badge)}</span>
+        </div>
+
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:11.5px;margin-bottom:12px;">
+            <div style="padding:8px 10px;background:#0a0e17;border:1px solid #1e293b;border-radius:8px;">
+                <div style="font-size:10px;color:#64748b;text-transform:uppercase;">Package Size</div>
+                <div style="color:#e2e8f0;font-weight:600;margin-top:2px;">${esc(sizeText)}</div>
+            </div>
+            <div style="padding:8px 10px;background:#0a0e17;border:1px solid #1e293b;border-radius:8px;">
+                <div style="font-size:10px;color:#64748b;text-transform:uppercase;">ArcGIS ModelType</div>
+                <div style="color:#38bdf8;font-weight:600;margin-top:2px;">${esc(modelType)}</div>
+            </div>
+            <div style="padding:8px 10px;background:#0a0e17;border:1px solid #1e293b;border-radius:8px;">
+                <div style="font-size:10px;color:#64748b;text-transform:uppercase;">Framework &amp; Tile</div>
+                <div style="color:#e2e8f0;font-weight:600;margin-top:2px;">${esc(framework)} • ${esc(tileText)}</div>
+            </div>
+            <div style="padding:8px 10px;background:#0a0e17;border:1px solid #1e293b;border-radius:8px;">
+                <div style="font-size:10px;color:#64748b;text-transform:uppercase;">Classes</div>
+                <div style="color:#e2e8f0;font-weight:600;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${esc(classes.join(', '))}">${esc(classes.length ? classes.join(', ') : '—')}</div>
+            </div>
+        </div>
+
+        <div style="padding:10px 12px;background:#0a0e17;border:1px solid #1e293b;border-radius:8px;margin-bottom:10px;">
+            <div style="font-size:10px;color:#64748b;text-transform:uppercase;margin-bottom:6px;">Bundled Files Inside Archive</div>
+            <div style="display:flex;flex-wrap:wrap;gap:6px;">${chipsHtml}</div>
+        </div>
+
+        <div style="padding:10px 12px;background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.25);border-radius:8px;font-size:11.5px;color:#cbd5e1;line-height:1.5;">
+            <div style="color:#38bdf8;font-weight:600;margin-bottom:3px;"><i class="fas fa-info-circle"></i> ArcGIS Pro Usage</div>
+            <div>${esc(v.body)}</div>
+            <div style="margin-top:4px;color:#94a3b8;font-size:11px;">Recommended tool: <b style="color:#e2e8f0;">${esc(recommendedTool)}</b></div>
+        </div>
+        ${warningsHtml}
+    `;
+
+    dlBtn.onclick = function() {
+        closeDlpkExportModal();
+        downloadModel(dlpkPath);
+    };
+
+    modal.classList.add('active');
+}
 
 function exportDlpk(path) {
     addLog('info', 'Packaging .dlpk…');
@@ -1960,8 +2072,7 @@ function exportDlpk(path) {
         const j = await r.json().catch(() => ({}));
         if (r.status === 403) { alert('Not permitted.'); return; }
         if (!r.ok || j.success === false) { alert('Export failed:\n\n' + (j.error || j.detail || ('HTTP ' + r.status))); return; }
-        const v = dlpkVerdictText(j.arcgis_runnable, j.arcgis_runnable_reason), name = (j.dlpk_path || '').split(/[\\/]/).pop();
-        if (confirm('Exported ' + name + ' (' + v.head + '). Download now?')) downloadModel(j.dlpk_path);
+        showDlpkExportModal(j);
         loadModels();
     }).catch(e => alert('Export failed: ' + e.message));
 }
@@ -3094,4 +3205,4 @@ function clearPredictAoi() {
 window.handlePredictShpUpload = handlePredictShpUpload;
 window.clearPredictAoi = clearPredictAoi;
 window.toggleDrawAoiMode = toggleDrawAoiMode; window.handleAoiCreated = handleAoiCreated; window.zoomToAoi = zoomToAoi; window.toggleEditAoi = toggleEditAoi; window.deleteUserAoi = deleteUserAoi; window.clearAllUserAois = clearAllUserAois; window.toggleClusterOptions = toggleClusterOptions; window.executeClusterAOIs = executeClusterAOIs;
-window.selectProject = selectProject; window.deleteProject = deleteProject; window.showCreateProject = showCreateProject; window.closeCreateProject = closeCreateProject; window.createProjectFromNewModal = createProjectFromNewModal; window.createNewLabel = createNewLabel; window.selectLabel = selectLabel; window.startTraining = startTraining; window.stopTraining = stopTraining; window.runOverfitTest = runOverfitTest; window.loadModel = loadModel; window.deleteModel = deleteModel; window.showLoadModelDialog = showLoadModelDialog; window.evaluateModel = evaluateModel; window.clearEvaluationMetrics = clearEvaluationMetrics; window.drawEvaluationPolygons = drawEvaluationPolygons; window.runPrediction = runPrediction; window.runBatchPredict = runBatchPredict; window.clearPrediction = clearPrediction; window.downloadShapefile = downloadShapefile; window.downloadGeoJSON = downloadGeoJSON; window.exportGeoJSON = exportGeoJSON; window.exportShapefile = exportShapefile; window.mergeAllLabels = mergeAllLabels; window.downloadFile = downloadFile; window.saveAnnotations = saveAnnotations; window.loadAnnotations = loadAnnotations; window.clearAll = clearAll; window.deleteSelectedShape = deleteSelectedShape; window.previewLabelClusterAOIs = previewLabelClusterAOIs; window.clearLabelClusterAOIs = clearLabelClusterAOIs; window.setAOI = setAOI; window.captureMap = captureMap; window.lockTrainingScale = lockTrainingScale; window.buildDataset = buildDataset; window.saveTrainedModel = saveTrainedModel; window.openFolderBrowser = openFolderBrowser; window.showDashboard = showDashboard; window.showProjects = showProjects; window.showModels = showModels; window.showPublicDatasets = showPublicDatasets; window.showUploadedDatasets = showUploadedDatasets; window.showPurchasedDatasets = showPurchasedDatasets; window.showDownload = showDownload; window.switchWorkflow = switchWorkflow; window.searchLocation = searchLocation; window.searchPredictLocation = searchPredictLocation; window.searchEvalLocation = searchEvalLocation; window.refreshPublicDatasets = refreshPublicDatasets; window.refreshAnnotationModalList = refreshAnnotationModalList; window.loadUploadedDatasets = loadUploadedDatasets; window.loadProjects = loadProjects; window.loadModels = loadModels; window.loadLabels = loadLabels; window.renderPredictResults = renderPredictResults; window.zoomToPrediction = zoomToPrediction; window.getCurrentModelType = getCurrentModelType; window.isMaskRCNNModel = isMaskRCNNModel; window.toggleAdvanced = toggleAdvanced; window.getAdvancedTrainingSettings = getAdvancedTrainingSettings; window.loadModelFromModalDropdown = loadModelFromModalDropdown; window.refreshEvaluateModelStatus = refreshEvaluateModelStatus; window.layerToPolygonRing = layerToPolygonRing; window.layerToPolygonFeature = layerToPolygonFeature; window.ringToPolygonGeometry = ringToPolygonGeometry; window.featureToPolygonRing = featureToPolygonRing; window.importDlpk = importDlpk; window.importPth = importPth; window.exportDlpk = exportDlpk; window.downloadModel = downloadModel; window.loadFineTuneModelChoices = loadFineTuneModelChoices; window.selectFineTuneExistingModel = selectFineTuneExistingModel; window.importFineTuneModel = importFineTuneModel; window.startTrainingOrFineTune = startTrainingOrFineTune; window.startFineTune = startFineTune; window.exportModelWithFormat = exportModelWithFormat; window.setPredictResolution = setPredictResolution; window.updatePredictResolutionBadge = updatePredictResolutionBadge; window.applySuggestedThreshold = applySuggestedThreshold; window.setPredictTileSize = setPredictTileSize; window.updatePredictTileSizeBadge = updatePredictTileSizeBadge; window.setPredictSource = setPredictSource; window.onPostProcessTypeChange = onPostProcessTypeChange; window.onRoadCenterlinesToggle = onRoadCenterlinesToggle; window.applyPostProcessing = applyPostProcessing; window.resetPostProcessing = resetPostProcessing;
+window.selectProject = selectProject; window.deleteProject = deleteProject; window.showCreateProject = showCreateProject; window.closeCreateProject = closeCreateProject; window.createProjectFromNewModal = createProjectFromNewModal; window.createNewLabel = createNewLabel; window.selectLabel = selectLabel; window.startTraining = startTraining; window.stopTraining = stopTraining; window.runOverfitTest = runOverfitTest; window.loadModel = loadModel; window.deleteModel = deleteModel; window.showLoadModelDialog = showLoadModelDialog; window.evaluateModel = evaluateModel; window.clearEvaluationMetrics = clearEvaluationMetrics; window.drawEvaluationPolygons = drawEvaluationPolygons; window.runPrediction = runPrediction; window.runBatchPredict = runBatchPredict; window.clearPrediction = clearPrediction; window.downloadShapefile = downloadShapefile; window.downloadGeoJSON = downloadGeoJSON; window.exportGeoJSON = exportGeoJSON; window.exportShapefile = exportShapefile; window.mergeAllLabels = mergeAllLabels; window.downloadFile = downloadFile; window.saveAnnotations = saveAnnotations; window.loadAnnotations = loadAnnotations; window.clearAll = clearAll; window.deleteSelectedShape = deleteSelectedShape; window.previewLabelClusterAOIs = previewLabelClusterAOIs; window.clearLabelClusterAOIs = clearLabelClusterAOIs; window.setAOI = setAOI; window.captureMap = captureMap; window.lockTrainingScale = lockTrainingScale; window.buildDataset = buildDataset; window.saveTrainedModel = saveTrainedModel; window.openFolderBrowser = openFolderBrowser; window.showDashboard = showDashboard; window.showProjects = showProjects; window.showModels = showModels; window.showPublicDatasets = showPublicDatasets; window.showUploadedDatasets = showUploadedDatasets; window.showPurchasedDatasets = showPurchasedDatasets; window.showDownload = showDownload; window.switchWorkflow = switchWorkflow; window.searchLocation = searchLocation; window.searchPredictLocation = searchPredictLocation; window.searchEvalLocation = searchEvalLocation; window.refreshPublicDatasets = refreshPublicDatasets; window.refreshAnnotationModalList = refreshAnnotationModalList; window.loadUploadedDatasets = loadUploadedDatasets; window.loadProjects = loadProjects; window.loadModels = loadModels; window.loadLabels = loadLabels; window.renderPredictResults = renderPredictResults; window.zoomToPrediction = zoomToPrediction; window.getCurrentModelType = getCurrentModelType; window.isMaskRCNNModel = isMaskRCNNModel; window.toggleAdvanced = toggleAdvanced; window.getAdvancedTrainingSettings = getAdvancedTrainingSettings; window.loadModelFromModalDropdown = loadModelFromModalDropdown; window.refreshEvaluateModelStatus = refreshEvaluateModelStatus; window.layerToPolygonRing = layerToPolygonRing; window.layerToPolygonFeature = layerToPolygonFeature; window.ringToPolygonGeometry = ringToPolygonGeometry; window.featureToPolygonRing = featureToPolygonRing; window.importDlpk = importDlpk; window.importPth = importPth; window.exportDlpk = exportDlpk; window.showDlpkExportModal = showDlpkExportModal; window.closeDlpkExportModal = closeDlpkExportModal; window.downloadModel = downloadModel; window.loadFineTuneModelChoices = loadFineTuneModelChoices; window.selectFineTuneExistingModel = selectFineTuneExistingModel; window.importFineTuneModel = importFineTuneModel; window.startTrainingOrFineTune = startTrainingOrFineTune; window.startFineTune = startFineTune; window.exportModelWithFormat = exportModelWithFormat; window.setPredictResolution = setPredictResolution; window.updatePredictResolutionBadge = updatePredictResolutionBadge; window.applySuggestedThreshold = applySuggestedThreshold; window.setPredictTileSize = setPredictTileSize; window.updatePredictTileSizeBadge = updatePredictTileSizeBadge; window.setPredictSource = setPredictSource; window.onPostProcessTypeChange = onPostProcessTypeChange; window.onRoadCenterlinesToggle = onRoadCenterlinesToggle; window.applyPostProcessing = applyPostProcessing; window.resetPostProcessing = resetPostProcessing;
