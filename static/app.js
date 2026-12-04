@@ -1882,6 +1882,8 @@ function loadModel(path) {
         } else if (ppSelect) {
             if (d.model_type === 'sam_road' || _lblLow === 'road' || _lblLow === 'roads') {
                 ppSelect.value = 'roads';
+            } else if (_lblLow.includes('water') || _lblLow === 'wb' || _lblLow.startsWith('wb_') || _mdlLow.includes('water') || _mdlLow.includes('wb_')) {
+                ppSelect.value = 'water_bodies';
             } else if (_lblLow.includes('storage') || _lblLow.includes('tank') || _lblLow === 'st' || _lblLow.startsWith('st_') || _mdlLow.includes('storage') || _mdlLow.includes('tank')) {
                 ppSelect.value = 'storage_tanks';
             } else if (_lblLow.includes('building') || _mdlLow.includes('building')) {
@@ -2382,19 +2384,24 @@ function getPredictCoveragePctText() {
     return Number.isFinite(pct) ? pct.toFixed(1) : '0.0';
 }
 
+const COVERAGE_FEATURE_META = {
+    roads:        { label: 'Road Coverage:',  tag: 'roads', title: 'Roads',        unit: 'road coverage' },
+    water_bodies: { label: 'Water Coverage:', tag: 'water', title: 'Water Bodies', unit: 'water coverage' },
+};
+
 function updatePredictMetricDisplay(count, { updateStatus = true } = {}) {
     const featureType = document.getElementById('postProcessType')?.value || 'none';
-    const isRoads = featureType === 'roads';
+    const covMeta = COVERAGE_FEATURE_META[featureType];
     const labelEl = document.getElementById('predictCountLabel');
     const valEl = document.getElementById('predictObjectCount');
     const ps = document.getElementById('predictStatus');
     const hasPred = !!(lastPredictionGeojson && Array.isArray(lastPredictionGeojson.features));
 
-    if (isRoads) {
+    if (covMeta) {
         const pctStr = hasPred ? `${getPredictCoveragePctText()}%` : '0%';
-        if (labelEl) labelEl.textContent = 'Road Coverage:';
+        if (labelEl) labelEl.textContent = covMeta.label;
         if (valEl) valEl.textContent = pctStr;
-        if (updateStatus && ps && hasPred) { ps.textContent = `✅ ${pctStr} roads`; ps.style.color = '#34d399'; }
+        if (updateStatus && ps && hasPred) { ps.textContent = `✅ ${pctStr} ${covMeta.tag}`; ps.style.color = '#34d399'; }
     } else {
         if (labelEl) labelEl.textContent = 'Objects:';
         if (valEl) valEl.textContent = String(count);
@@ -2402,13 +2409,18 @@ function updatePredictMetricDisplay(count, { updateStatus = true } = {}) {
     }
 }
 
-function buildRoadsSummaryHtml(count) {
+function buildCoverageSummaryHtml(featureType = 'roads') {
+    const covMeta = COVERAGE_FEATURE_META[featureType] || COVERAGE_FEATURE_META.roads;
     const pctStr = getPredictCoveragePctText();
     const meta = lastPredictionCoverageMeta || {};
     const aoiHa = meta.aoi_area_m2 > 0 ? (meta.aoi_area_m2 / 10000).toFixed(2) : null;
-    const roadHa = meta.aoi_area_m2 > 0 ? (meta.covered_area_m2 / 10000).toFixed(2) : null;
-    const areaTxt = (aoiHa && roadHa) ? ` (${roadHa} / ${aoiHa} ha)` : '';
-    return `<span style="color:#34d399;">Roads: <b>${pctStr}%</b> of AOI covered${areaTxt}</span>`;
+    const covHa = meta.aoi_area_m2 > 0 ? (meta.covered_area_m2 / 10000).toFixed(2) : null;
+    const areaTxt = (aoiHa && covHa) ? ` (${covHa} / ${aoiHa} ha)` : '';
+    return `<span style="color:#34d399;">${covMeta.title}: <b>${pctStr}%</b> of AOI covered${areaTxt}</span>`;
+}
+
+function buildRoadsSummaryHtml(count) {
+    return buildCoverageSummaryHtml('roads');
 }
 
 function createPredictGeoJsonLayer(geojson) {
@@ -2455,6 +2467,8 @@ function handlePredictionResponse(d, predictionStartedAt, ps) {
     const elapsedSeconds = Number.isFinite(Number(d.duration_seconds)) ? Number(d.duration_seconds) : Math.max(0, (Date.now() - predictionStartedAt) / 1000);
     if (ppType === 'roads') {
         addLog('success', `Prediction completed in ${elapsedSeconds.toFixed(1)}s: ${getPredictCoveragePctText()}% road coverage in AOI (${count} segments)`);
+    } else if (ppType === 'water_bodies') {
+        addLog('success', `Prediction completed in ${elapsedSeconds.toFixed(1)}s: ${getPredictCoveragePctText()}% water coverage in AOI`);
     } else if (alreadyApplied && ppType === 'storage_tanks') {
         addLog('success', `Prediction completed in ${elapsedSeconds.toFixed(1)}s: ${count} circular tanks` + (ignoredMinor ? ` (${ignoredMinor} noise/non-circular patch(es) removed)` : ''));
         if (ps) { ps.textContent = `✅ ${count} tanks (Circularized)`; ps.style.color = '#34d399'; }
@@ -2487,10 +2501,12 @@ function handlePredictionResponse(d, predictionStartedAt, ps) {
     } else if (count > 0 && (ppType === 'buildings' || ppType === 'storage_tanks')) {
         applyPostProcessing(true);
     } else if (ppType === 'roads') {
-        if (ppSummaryEl) ppSummaryEl.innerHTML = buildRoadsSummaryHtml(count);
+        if (ppSummaryEl) ppSummaryEl.innerHTML = buildCoverageSummaryHtml('roads');
         if (count > 0 && document.getElementById('showRoadCenterlines')?.checked) {
             onRoadCenterlinesToggle();
         }
+    } else if (ppType === 'water_bodies') {
+        if (ppSummaryEl) ppSummaryEl.innerHTML = buildCoverageSummaryHtml('water_bodies');
     } else if (ppSummaryEl) {
         ppSummaryEl.innerHTML = count > 0 ? `<span style="color:#94a3b8;">Mode: ${ppType} (raw output)</span>` : '';
     }
@@ -2717,9 +2733,15 @@ function renderPredictResults(geojson, meta) {
         return;
     }
     const feats = [...geojson.features].sort((a, b) => (b.properties?.confidence || 0) - (a.properties?.confidence || 0));
-    const isRoads = (document.getElementById('postProcessType')?.value || '') === 'roads';
+    const ppCurType = document.getElementById('postProcessType')?.value || '';
+    const isRoads = ppCurType === 'roads';
+    const isWater = ppCurType === 'water_bodies';
     const isCenterlineView = isRoads && !!document.getElementById('showRoadCenterlines')?.checked && feats.some(f => f?.geometry?.type === 'LineString' || f?.geometry?.type === 'MultiLineString');
-    const hdrTxt = isRoads ? `${getPredictCoveragePctText()}% road coverage in AOI (${feats.length} ${isCenterlineView ? 'centerline' : 'segment'}${feats.length === 1 ? '' : 's'})` : `${feats.length} object${feats.length === 1 ? '' : 's'} detected`;
+    const hdrTxt = isRoads
+        ? `${getPredictCoveragePctText()}% road coverage in AOI (${feats.length} ${isCenterlineView ? 'centerline' : 'segment'}${feats.length === 1 ? '' : 's'})`
+        : (isWater
+            ? `${getPredictCoveragePctText()}% water coverage in AOI`
+            : `${feats.length} object${feats.length === 1 ? '' : 's'} detected`);
     let html = `<div style="font-size:10px;color:#64748b;margin-bottom:6px;padding-bottom:4px;border-bottom:1px solid #1e293b;">${hdrTxt}</div>`;
     feats.forEach((f, i) => { const p = f.properties || {}, conf = ((p.confidence || 0) * 100).toFixed(1), sizeTxt = (p.centerline && p.length_m !== undefined) ? `${Math.round(p.length_m)}m` : `${Math.round(p.area || 0)}px`, cls = p.class_name || 'default', confColor = conf >= 70 ? '#34d399' : conf >= 50 ? '#fbbf24' : '#f87171'; html += `<div class="predict-result-row" style="display:flex;align-items:center;gap:6px;padding:5px 6px;border-bottom:1px solid #1e293b;font-size:10px;color:#e2e8f0;cursor:pointer;transition:background 0.15s;" onmouseover="this.style.background='#1e293b'" onmouseout="this.style.background='transparent'" onclick="zoomToPrediction(${i})"><span style="display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;border-radius:3px;background:#1e293b;color:#4ecdc4;font-size:9px;font-weight:700;">${i + 1}</span><span style="flex:1;color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${cls}</span><span style="color:${confColor};font-weight:700;">${conf}%</span><span style="color:#64748b;font-size:9px;">${sizeTxt}</span></div>`; });
     panel.innerHTML = html; window.__lastPredFeatures = feats;
@@ -2762,6 +2784,7 @@ const PREDICT_FEATURE_PRESETS = {
     buildings:     { targetRes: 0.5, tileSize: 256, threshold: 0.50, nmsThreshold: 0.10, maxSize: 0, minSize: 0 },
     storage_tanks: { targetRes: 1.0, tileSize: 256, threshold: 0.50, nmsThreshold: 0.10, maxSize: 0, minSize: 0 },
     roads:         { targetRes: 1.0, tileSize: 512, threshold: 0.35, nmsThreshold: 0.10, maxSize: 0, minSize: 0 },
+    water_bodies:  { targetRes: 1.0, tileSize: 256, threshold: 0.50, nmsThreshold: 0.10, maxSize: 0, minSize: 0 },
 };
 
 function updateRoadCenterlinesVisibility(featureType) {
@@ -2873,9 +2896,15 @@ function onPostProcessTypeChange() {
             const restored = JSON.parse(JSON.stringify(srcGeojson));
             _updatePredictMapWithGeojson(restored, originalPredictionShp);
             updatePredictMetricDisplay(restored.features.length, { updateStatus: true });
-            if (summaryEl) summaryEl.innerHTML = buildRoadsSummaryHtml(restored.features.length);
+            if (summaryEl) summaryEl.innerHTML = buildCoverageSummaryHtml('roads');
             addLog('info', `Post Processing set to Roads — ${getPredictCoveragePctText()}% of AOI covered (${restored.features.length} segments).`);
         }
+    } else if (featureType === 'water_bodies') {
+        const restored = JSON.parse(JSON.stringify(srcGeojson));
+        _updatePredictMapWithGeojson(restored, originalPredictionShp);
+        updatePredictMetricDisplay(restored.features.length, { updateStatus: true });
+        if (summaryEl) summaryEl.innerHTML = buildCoverageSummaryHtml('water_bodies');
+        addLog('info', `Post Processing set to Water Bodies — ${getPredictCoveragePctText()}% of AOI covered.`);
     } else {
         const restored = JSON.parse(JSON.stringify(srcGeojson));
         _updatePredictMapWithGeojson(restored, originalPredictionShp);
