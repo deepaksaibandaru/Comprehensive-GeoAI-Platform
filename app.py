@@ -124,7 +124,7 @@ if _bootstrap:
     print("  Shown once. Change it after signing in.")
     print("=" * 64 + "\n")
 
-LOGIN_PUBLIC_PATHS = frozenset({"/login", "/logout", "/favicon.ico", "/api/health"})
+LOGIN_PUBLIC_PATHS = frozenset({"/login", "/logout", "/favicon.ico", "/api/health", "/static/braein_logo.png"})
 API_KEY_ROLE = os.environ.get("API_KEY_ROLE", "admin").strip().lower()
 
 def _wants_html(request: Request) -> bool:
