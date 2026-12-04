@@ -1,10 +1,10 @@
-"""clean_dataset.py - Remove empty-mask and unpaired chips from a Braein.ai label dataset.
+"""clean_dataset.py - Remove empty-mask and unpaired chips from Braein.ai label datasets.
 
 Usage (after `git pull`):
-    python clean_dataset.py
-    python clean_dataset.py --label st_0312
-    python clean_dataset.py --label st_0312 --keep-neg-ratio 0.1
-    python clean_dataset.py --label st_0312 --dry-run
+    python clean_dataset.py                  # auto-cleans all label datasets under labels/
+    python clean_dataset.py --label wb_0412  # clean only a specific label
+    python clean_dataset.py --keep-neg-ratio 0.1
+    python clean_dataset.py --dry-run
 """
 
 import argparse
@@ -265,9 +265,26 @@ def clean_label_dataset(
     return {"chips": chips_summary, "splits": split_summaries, "total_chips": total_chips, "updated_projects": updated_projects}
 
 
+def _discover_label_dirs(labels_root: Path) -> list:
+    """Return sorted label folders under labels/ that contain chips/ or dataset/."""
+    if not labels_root.is_dir():
+        return []
+    found = []
+    for entry in sorted(labels_root.iterdir(), key=lambda p: p.name.casefold()):
+        if not entry.is_dir():
+            continue
+        if (entry / "chips").is_dir() or (entry / "dataset").is_dir():
+            found.append(entry)
+    return found
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Clean empty-mask and unpaired chips for a label dataset.")
-    parser.add_argument("--label", default="st_0312", help="Label folder name under labels/ (default: st_0312)")
+    parser = argparse.ArgumentParser(description="Clean empty-mask and unpaired chips for label datasets.")
+    parser.add_argument(
+        "--label",
+        default=None,
+        help="Optional label folder name under labels/ (default: auto-detect and clean all labels under labels/)",
+    )
     parser.add_argument(
         "--keep-neg-ratio",
         type=float,
@@ -284,31 +301,41 @@ def main() -> None:
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent
-    label_dir = repo_root / "labels" / args.label.lower().replace(" ", "_")
+    labels_root = repo_root / "labels"
+    projects_file = repo_root / "projects" / "projects.json"
+
+    if args.label:
+        target_dirs = [labels_root / args.label.lower().replace(" ", "_")]
+    else:
+        target_dirs = _discover_label_dirs(labels_root)
+        if not target_dirs:
+            print(f"No label datasets with chips/ or dataset/ found under: {labels_root}")
+            return
 
     mode_tag = "[DRY RUN] " if args.dry_run else ""
-    print(f"{mode_tag}Cleaning label dataset: {label_dir}")
-    res = clean_label_dataset(
-        label_dir,
-        keep_neg_ratio=args.keep_neg_ratio,
-        min_fg_pixels=args.min_fg_pixels,
-        dry_run=args.dry_run,
-        projects_file=repo_root / "projects" / "projects.json",
-    )
+    for label_dir in target_dirs:
+        print(f"{mode_tag}Cleaning label dataset: {label_dir}")
+        res = clean_label_dataset(
+            label_dir,
+            keep_neg_ratio=args.keep_neg_ratio,
+            min_fg_pixels=args.min_fg_pixels,
+            dry_run=args.dry_run,
+            projects_file=projects_file,
+        )
 
-    if res["chips"]:
-        c = res["chips"]
-        print(
-            f"  chips/   -> kept={c['kept_total']} (pos={c['kept_pos']}, neg={c['kept_neg']}), "
-            f"removed unpaired={c['unpaired_removed']}, empty_mask={c['empty_removed']}"
-        )
-    for split, st in res["splits"].items():
-        print(
-            f"  {split:<7s}  -> kept={st['kept_total']} (pos={st['kept_pos']}, neg={st['kept_neg']}), "
-            f"removed unpaired={st['unpaired_removed']}, empty_mask={st['empty_removed']}, synced={st['sync_removed']}"
-        )
-    if res["updated_projects"]:
-        print(f"  projects.json -> updated chips_count={res['total_chips']} for {res['updated_projects']}")
+        if res["chips"]:
+            c = res["chips"]
+            print(
+                f"  chips/   -> kept={c['kept_total']} (pos={c['kept_pos']}, neg={c['kept_neg']}), "
+                f"removed unpaired={c['unpaired_removed']}, empty_mask={c['empty_removed']}"
+            )
+        for split, st in res["splits"].items():
+            print(
+                f"  {split:<7s}  -> kept={st['kept_total']} (pos={st['kept_pos']}, neg={st['kept_neg']}), "
+                f"removed unpaired={st['unpaired_removed']}, empty_mask={st['empty_removed']}, synced={st['sync_removed']}"
+            )
+        if res["updated_projects"]:
+            print(f"  projects.json -> updated chips_count={res['total_chips']} for {res['updated_projects']}")
     print(f"{mode_tag}Done.")
 
 
